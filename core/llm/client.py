@@ -16,6 +16,7 @@ import logging
 from core.llm.types import Message, LLMResponse, LLMConfig
 from core.llm.request import LLMRequest, priority_for
 from core.llm.gateway import LLMGateway, GatewayEventCallback, _noop_event
+from core.llm.errors import BudgetExhaustedError
 from core.llm.providers.openai import call_openai
 
 logger = logging.getLogger(__name__)
@@ -53,8 +54,18 @@ class LLMClient:
         self._gateway = gateway or LLMGateway(redis_client=None, on_event=on_event)
 
     def attach_budget(self, budget) -> None:
-        """Attach a ResearchBudget; token usage is auto-recorded after each call."""
+        """Attach a ResearchBudget; token and USD usage is auto-recorded after each call."""
         self._budget = budget
+
+    @property
+    def estimated_cost_usd(self) -> float:
+        if self._budget is not None:
+            return round(getattr(self._budget, "estimated_cost_usd", 0.0), 6)
+        return 0.0
+
+    def record_tool_call(self, count: int = 1) -> None:
+        if self._budget is not None and hasattr(self._budget, "record_tool_call"):
+            self._budget.record_tool_call(count)
 
     async def complete(
         self,
@@ -64,6 +75,15 @@ class LLMClient:
         agent_name: str = "",
     ) -> LLMResponse:
         cfg = self.low_complexity_config if complexity == "low" and self.low_complexity_config else self.config
+
+        # Hard budget guard: never exceed absolute token/cost/request caps
+        if self._budget is not None and self._budget.is_hard_exhausted():
+            raise BudgetExhaustedError(
+                f"Job budget hard-exhausted before {agent_name or 'LLM'} call: {self._budget.summary()}",
+                provider=cfg.provider,
+                model=cfg.model,
+                agent=agent_name,
+            )
 
         # In-process cache (SHA-256 of provider+model+messages)
         cache_key = None
@@ -98,9 +118,14 @@ class LLMClient:
         self.total_tokens_in += result.tokens_in
         self.total_tokens_out += result.tokens_out
 
-        # Auto-record into budget if one is attached (set by engine)
+        # Auto-record tokens + exact estimated USD cost into budget
         if self._budget is not None:
-            self._budget.record(result.tokens_in, result.tokens_out)
+            self._budget.record(
+                result.tokens_in,
+                result.tokens_out,
+                model=cfg.model,
+                provider=cfg.provider,
+            )
 
         return result
 

@@ -147,6 +147,14 @@ async def _call_provider(config: LLMConfig, messages: list[Message],
 def _raise_classified(msg: str, *, provider: str, model: str = "") -> None:
     """Convert RuntimeError message text to a typed LLMError and raise it."""
     m = msg.lower()
+    if (
+        "insufficient_quota" in m
+        or "exceeded your current quota" in m
+        or "credit balance is too low" in m
+        or "billing" in m
+        or "quota exhausted" in m
+    ):
+        raise QuotaExhaustedError(msg, provider=provider, model=model)
     if "rate-limited" in m or "rate limit" in m or "429" in m or "resource_exhausted" in m:
         raise RateLimitError(msg, provider=provider, model=model)
     if "rejected api key" in m or "access denied" in m or "401" in m or "403" in m:
@@ -324,8 +332,8 @@ class LLMGateway:
                 latency = time.monotonic() - t0
                 actual_tokens = result.tokens_in + result.tokens_out
 
-                # Ingest any rate-limit headers (none available from existing
-                # providers in Phase 1 — they don't surface headers yet)
+                # Ingest any rate-limit headers & recover AIMD concurrency on clean call
+                self._rate_limiter.record_success(credential_id)
                 await self._circuit.record_success(prov_cb_key)
                 await self._circuit.record_success(cred_cb_key)
 
@@ -352,7 +360,10 @@ class LLMGateway:
                 raise
 
             except PermanentLLMError as exc:
-                await self._circuit.record_failure(cred_cb_key, force_open=isinstance(exc, InvalidAPIKeyError))
+                await self._circuit.record_failure(
+                    cred_cb_key,
+                    force_open=isinstance(exc, (InvalidAPIKeyError, QuotaExhaustedError)),
+                )
                 await self._rate_limiter.release(token, actual_tokens=0)
                 logger.error(
                     "Permanent LLM error: %s req=%s", exc, req.request_id
@@ -362,14 +373,15 @@ class LLMGateway:
             except RateLimitError as exc:
                 retry_after = exc.retry_after
                 await self._rate_limiter.release(token, actual_tokens=0)
+                new_factor = self._rate_limiter.record_rate_limit_hit(credential_id)
                 if retry_after:
                     await self._rate_limiter.set_cooldown(credential_id, retry_after)
 
                 await self._circuit.record_failure(cred_cb_key)
                 wait = _backoff(attempt, retry_after)
                 logger.warning(
-                    "Rate limit on %s cred=%s attempt=%d/%d; back-off %.1fs",
-                    provider, credential_id, attempt, self._cfg.max_retries, wait,
+                    "Rate limit on %s cred=%s attempt=%d/%d (throttle=%.2f); back-off %.1fs",
+                    provider, credential_id, attempt, self._cfg.max_retries, new_factor, wait,
                 )
                 await self._on_event({
                     "type": "llm_waiting",

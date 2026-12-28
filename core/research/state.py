@@ -68,3 +68,6 @@ class ResearchState:
     claims: list = field(default_factory=list)  # list[core.research.evidence.models.AtomicClaim]
     challenges: list = field(default_factory=list)  # list[core.research.reasoning.models.ResearchChallenge]
     report_plan: Optional[object] = None  # core.research.synthesis.models.ReportPlan
+    # Phase 2: Supervisor + Parallel Specialist Sub-Agent notes & gap reflections
+    notes: list = field(default_factory=list)        # list[core.research.schemas.ResearchNote]
+    gap_history: list = field(default_factory=list)  # list[core.research.schemas.GapAnalysis]

@@ -15,6 +15,7 @@ from core.queue.worker import get_redis_settings
 from core.llm.client import LLMClient
 from core.llm.types import LLMConfig, Message as LLMMessage
 from core.research.modes import get_mode_config, list_available_modes
+from core.research.schemas import BudgetPolicy, PlanApprovalRequest
 router = APIRouter(prefix="/v1", tags=["research"])
 
 
@@ -29,6 +30,9 @@ class ResearchRequest(BaseModel):
     api_key: Optional[str] = None
     base_url: Optional[str] = None
     model: Optional[str] = None
+    worker_model: Optional[str] = None
+    auto_approve: bool = True
+    budget: Optional[BudgetPolicy] = None
 
 
 class ResearchResponse(BaseModel):
@@ -52,6 +56,15 @@ class ChatRequest(BaseModel):
     model: Optional[str] = None
 
 
+class BatchResearchRequest(BaseModel):
+    queries: list[str]
+    mode: Optional[str] = "research"
+    max_rounds: int = 3
+    total_max_cost_usd: float = 5.0
+    auto_approve: bool = True
+    worker_model: Optional[str] = None
+
+
 @router.get("/modes")
 async def get_modes():
     return {"modes": list_available_modes()}
@@ -60,7 +73,25 @@ async def get_modes():
 @router.post("/research", response_model=ResearchResponse, status_code=202)
 async def submit_research(body: ResearchRequest, request: Request):
     from core.sentinel.policy import validate_job_policy
+    from core.raas.control_plane import get_idempotency_store
     from fastapi import HTTPException
+
+    # Idempotency-Key guard: prevent duplicate job creation / double billing on retries
+    idem_key = request.headers.get("Idempotency-Key")
+    tenant_scope = getattr(request.state, "org_id", None) or "byok"
+    if idem_key:
+        existing_id = get_idempotency_store().get(tenant_scope, idem_key)
+        if existing_id:
+            async with get_db_session() as db:
+                existing_job = await db.get(ResearchJob, existing_id)
+                if existing_job:
+                    return ResearchResponse(
+                        id=existing_job.id,
+                        status=existing_job.status,
+                        query=existing_job.query,
+                        mode=getattr(existing_job, "mode", None) or "research",
+                        created_at=existing_job.created_at.isoformat(),
+                    )
 
     provider = body.provider or (
         getattr(request.state, "transient_backend", None) or {}
@@ -91,10 +122,15 @@ async def submit_research(body: ResearchRequest, request: Request):
         final_backend["base_url"] = body.base_url
     if body.model:
         final_backend["model"] = body.model
+    if body.worker_model:
+        final_backend["worker_model"] = body.worker_model
 
     mode_cfg = get_mode_config(body.mode)
-    metadata = body.metadata or {}
+    metadata = dict(body.metadata) if body.metadata else {}
     metadata["mode"] = mode_cfg.name
+    metadata["auto_approve"] = body.auto_approve
+    if body.budget is not None:
+        metadata["budget"] = body.budget.model_dump()
 
 
     if final_backend:
@@ -143,6 +179,9 @@ async def submit_research(body: ResearchRequest, request: Request):
     await redis.enqueue_job("run_research_job", job_id, _job_id=job_id)
     await redis.aclose()
 
+    if idem_key:
+        get_idempotency_store().set(tenant_scope, idem_key, job_id)
+
     return ResearchResponse(
         id=job_id,
         status="queued",
@@ -150,6 +189,40 @@ async def submit_research(body: ResearchRequest, request: Request):
         mode=mode_cfg.name,
         created_at=job.created_at.isoformat(),
     )
+
+
+@router.post("/research/batch", status_code=202)
+async def submit_research_batch(body: BatchResearchRequest, request: Request):
+    """Submit up to 25 research jobs under a single shared USD cost ceiling."""
+    if not body.queries or len(body.queries) > 25:
+        raise HTTPException(status_code=422, detail="Batch must contain between 1 and 25 queries.")
+
+    per_job_cost = round(max(0.05, body.total_max_cost_usd / len(body.queries)), 4)
+    base_policy = BudgetPolicy.for_mode(body.mode or "research")
+    shared_budget = base_policy.model_copy(update={"max_cost_usd": per_job_cost})
+
+    batch_id = f"bat_{uuid.uuid4().hex[:12]}"
+    created_jobs = []
+    for q in body.queries:
+        sub_req = ResearchRequest(
+            query=q,
+            mode=body.mode,
+            max_rounds=body.max_rounds,
+            auto_approve=body.auto_approve,
+            worker_model=body.worker_model,
+            budget=shared_budget,
+            metadata={"batch_id": batch_id},
+        )
+        res = await submit_research(sub_req, request)
+        created_jobs.append(res.model_dump())
+
+    return {
+        "batch_id": batch_id,
+        "count": len(created_jobs),
+        "total_max_cost_usd": body.total_max_cost_usd,
+        "per_job_max_cost_usd": per_job_cost,
+        "jobs": created_jobs,
+    }
 
 
 @router.get("/research/{job_id}")
@@ -177,6 +250,15 @@ async def get_research_job(job_id: str, request: Request):
         "finished_at": job.finished_at.isoformat() if job.finished_at else None,
         "error": job.error,
     }
+    if job.metadata_json:
+        try:
+            meta = json.loads(job.metadata_json)
+            if "plan" in meta:
+                response_data["plan"] = meta["plan"]
+            if "budget" in meta:
+                response_data["budget"] = meta["budget"]
+        except Exception:
+            pass
 
     if job.status in ("running", "completed"):
         async with get_db_session() as db:
@@ -227,44 +309,161 @@ async def get_research_job(job_id: str, request: Request):
     return response_data
 
 
+@router.get("/research/{job_id}/trace")
+async def get_research_trace(job_id: str, request: Request):
+    """Return full agent execution trace and cost breakdown for observability."""
+    from db.models.tenant import AgentTrace
+
+    async with get_db_session() as db:
+        job = await db.get(ResearchJob, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        res = await db.execute(
+            select(AgentTrace).where(AgentTrace.job_id == job_id).order_by(AgentTrace.created_at.asc())
+        )
+        traces = res.scalars().all()
+
+    total_tokens = sum((t.tokens_in + t.tokens_out) for t in traces)
+    total_cost = round(sum(t.cost_usd for t in traces), 6)
+    total_latency_ms = sum(t.latency_ms for t in traces)
+
+    return {
+        "job_id": job_id,
+        "status": job.status,
+        "summary": {
+            "step_count": len(traces),
+            "total_tokens": total_tokens,
+            "total_cost_usd": total_cost,
+            "total_latency_ms": total_latency_ms,
+        },
+        "steps": [
+            {
+                "id": t.id,
+                "node_name": t.node_name,
+                "agent_role": t.agent_role,
+                "model": t.model,
+                "tokens_in": t.tokens_in,
+                "tokens_out": t.tokens_out,
+                "cost_usd": t.cost_usd,
+                "latency_ms": t.latency_ms,
+                "created_at": t.created_at.isoformat(),
+            }
+            for t in traces
+        ],
+    }
+
+
 @router.get("/research/{job_id}/stream")
 async def stream_research_progress(job_id: str, request: Request):
+    """Real-time SSE stream backed by Redis Pub/Sub with DB progress fallback."""
     import asyncio
+    from core.config import settings
+
     async def event_generator():
         last_pct = -1
         last_source_count = -1
-        while True:
-            # If client disconnects, stop streaming
-            if await request.is_disconnected():
-                break
+        pubsub = None
+        redis_client = None
+        try:
+            import redis.asyncio as aioredis
+            redis_client = aioredis.from_url(settings.redis_url, decode_responses=True)
+            pubsub = redis_client.pubsub()
+            await pubsub.subscribe(f"vanta:events:{job_id}")
+        except Exception:
+            pubsub = None
 
-            async with get_db_session() as db:
-                job = await db.get(ResearchJob, job_id)
-                if not job:
-                    yield "event: error\ndata: {\"message\": \"Job not found\"}\n\n"
+        try:
+            while True:
+                if await request.is_disconnected():
                     break
 
-                # Count sources
-                sources_result = await db.execute(select(Source.id).where(Source.job_id == job_id))
-                source_count = len(sources_result.scalars().all())
+                # Drain any real-time Pub/Sub events immediately (non-blocking)
+                if pubsub is not None:
+                    try:
+                        msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.5)
+                        while msg is not None:
+                            if msg.get("type") == "message" and msg.get("data"):
+                                parsed = json.loads(msg["data"])
+                                ev_name = parsed.get("event", "progress")
+                                yield f"event: {ev_name}\ndata: {json.dumps(parsed)}\n\n"
+                            msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.05)
+                    except Exception:
+                        pass
 
-                if job.progress_pct != last_pct or source_count != last_source_count:
-                    payload = json.dumps({
-                        "status": job.status,
-                        "progress_pct": job.progress_pct,
-                        "source_count": source_count,
-                        "error": job.error
-                    })
-                    yield f"event: progress\ndata: {payload}\n\n"
-                    last_pct = job.progress_pct
-                    last_source_count = source_count
+                async with get_db_session() as db:
+                    job = await db.get(ResearchJob, job_id)
+                    if not job:
+                        yield 'event: error\ndata: {"message": "Job not found"}\n\n'
+                        break
 
-                if job.status in ("completed", "failed", "cancelled"):
-                    break
-            
-            await asyncio.sleep(2)
+                    sources_result = await db.execute(select(Source.id).where(Source.job_id == job_id))
+                    source_count = len(sources_result.scalars().all())
+
+                    if job.progress_pct != last_pct or source_count != last_source_count:
+                        payload = json.dumps({
+                            "status": job.status,
+                            "progress_pct": job.progress_pct,
+                            "source_count": source_count,
+                            "error": job.error,
+                        })
+                        yield f"event: progress\ndata: {payload}\n\n"
+                        last_pct = job.progress_pct
+                        last_source_count = source_count
+
+                    if job.status in ("completed", "completed_with_warnings", "failed", "cancelled", "awaiting_approval"):
+                        break
+
+                await asyncio.sleep(1.5)
+        finally:
+            if pubsub is not None:
+                try:
+                    await pubsub.unsubscribe(f"vanta:events:{job_id}")
+                    await pubsub.aclose()
+                except Exception:
+                    pass
+            if redis_client is not None:
+                try:
+                    await redis_client.aclose()
+                except Exception:
+                    pass
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+@router.post("/research/{job_id}/approve")
+async def approve_research_plan(job_id: str, body: PlanApprovalRequest, request: Request):
+    """HITL gate: approve (or edit) a paused research plan and resume execution."""
+    async with get_db_session() as db:
+        job = await db.get(ResearchJob, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if job.status != "awaiting_approval":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Job is not awaiting approval (current status: {job.status})",
+            )
+
+        if not body.approved:
+            job.status = "cancelled"
+            job.finished_at = datetime.now(timezone.utc)
+            return {"id": job.id, "status": "cancelled"}
+
+        meta = json.loads(job.metadata_json or "{}")
+        meta["plan_approved"] = True
+        if body.sub_questions:
+            meta["approved_sub_questions"] = body.sub_questions
+        if body.budget is not None:
+            meta["budget"] = body.budget.model_dump()
+        if body.notes:
+            meta["approval_notes"] = body.notes
+        job.metadata_json = json.dumps(meta)
+        job.status = "queued"
+
+    redis = await create_pool(get_redis_settings())
+    await redis.enqueue_job("run_research_job", job_id, _job_id=f"{job_id}_resumed")
+    await redis.aclose()
+
+    return {"id": job_id, "status": "queued", "plan_approved": True}
 
 
 @router.delete("/research/{job_id}", status_code=204)

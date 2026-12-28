@@ -36,6 +36,56 @@ async def auth_middleware(request: Request, call_next):
 
     presented_key = auth_header.removeprefix("Bearer ").strip()
 
+    # Multi-tenant RaaS API key (`vnt_live_...` or `vnt_test_...`)
+    if presented_key.startswith(("vnt_live_", "vnt_test_")):
+        import json as _json
+        from sqlalchemy import select
+        from db.session import get_db_session as _get_db_session
+        from db.models.tenant import ApiKey
+        from core.raas.control_plane import hash_api_key, get_org_rate_limiter
+
+        key_hash = hash_api_key(presented_key)
+        session_fn = get_db_session or _get_db_session
+        async with session_fn() as db:
+            res = await db.execute(select(ApiKey).where(ApiKey.key_hash == key_hash))
+            key_row = res.scalar_one_or_none()
+
+        if not key_row or key_row.revoked_at is not None:
+            return JSONResponse(
+                status_code=401,
+                content={"error": "Invalid or revoked Vanta RaaS API key."},
+                headers=_CORS_HEADERS,
+            )
+
+        decision = get_org_rate_limiter().check_request_rpm(key_row.id, key_row.rate_limit_rpm)
+        if not decision.allowed:
+            return JSONResponse(
+                status_code=429,
+                content={"error": "Organization rate limit exceeded.", "retry_after_seconds": decision.retry_after_s},
+                headers={**_CORS_HEADERS, "Retry-After": str(int(decision.retry_after_s))},
+            )
+
+        request.state.org_id = key_row.org_id
+        request.state.api_key_id = key_row.id
+        try:
+            request.state.api_key_scopes = _json.loads(key_row.scopes_json or "[]")
+        except Exception:
+            request.state.api_key_scopes = ["research:read", "research:write"]
+
+        # Optional BYOK LLM headers alongside RaaS key
+        llm_key = request.headers.get("X-LLM-Api-Key")
+        request.state.transient_backend = (
+            {
+                "provider": request.headers.get("X-Provider", "openai").lower(),
+                "api_key": llm_key,
+                "base_url": request.headers.get("X-Base-Url", "https://api.openai.com/v1"),
+                "model": request.headers.get("X-Model", "gpt-4o"),
+            }
+            if llm_key
+            else None
+        )
+        return await call_next(request)
+
     # Auto-detect provider from key prefix
     provider = None
     base_url = None

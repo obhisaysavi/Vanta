@@ -17,6 +17,7 @@ from api.routes.research import router as research_router
 from api.routes.reports import router as reports_router
 from api.routes.sources import router as sources_router
 from api.routes.webhooks import router as webhooks_router
+from api.routes.raas import router as raas_router
 from core.llm.http import close_http_client
 
 @asynccontextmanager
@@ -69,6 +70,7 @@ app.include_router(research_router)
 app.include_router(reports_router)
 app.include_router(sources_router)
 app.include_router(webhooks_router)
+app.include_router(raas_router)
 
 Instrumentator().instrument(app).expose(app, endpoint="/metrics")
 

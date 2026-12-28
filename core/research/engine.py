@@ -7,8 +7,15 @@ from typing import Callable, Awaitable
 from core.llm.client import LLMClient
 from core.llm.types import Message as LLMMessage
 from core.llm.budget import ResearchBudget
+from core.llm.errors import BudgetExhaustedError, QuotaExhaustedError
+from core.research.schemas import BudgetPolicy, ResearchNote
 from core.research.state import ResearchState, ValidatedSource, Finding
 from core.research.agents.coordinator import CoordinatorAgent
+from core.research.agents.supervisor import SupervisorAgent
+from core.research.agents.gap_analyzer import GapAnalyzerAgent
+from core.research.agents.citation_auditor import CitationAuditorAgent
+from core.research.subagents.runner import SharedDedupeGuard
+from core.events.bus import publish_job_event
 from core.research.agents.search import SearchAgent
 from core.research.agents.validator import ValidatorAgent
 from core.research.agents.extractor import ExtractorAgent
@@ -93,6 +100,11 @@ async def run_research(
     min_rounds: int = 2,
     max_empty_rounds: int = 2,
     synthesis_window: int = 6,
+    budget_policy: BudgetPolicy | None = None,
+    pause_after_plan: bool = False,
+    approved_sub_questions: list[str] | None = None,
+    use_multi_agent: bool = True,
+    search_fn: Callable | None = None,
 ):
     # Validate self-hosted providers that need an explicit base_url
     _provider = getattr(llm.config, "provider", "")
@@ -111,25 +123,24 @@ async def run_research(
                 citations=[],
             )
     mode_config = get_mode_config(mode)
-    effective_rounds = (
-        min(max_rounds, mode_config.max_rounds_cap)
-        if max_rounds
-        else mode_config.default_rounds
-    )
+    policy = budget_policy or BudgetPolicy.for_mode(mode_config.name)
+    requested_rounds = max_rounds if max_rounds else mode_config.default_rounds
+    effective_rounds = min(requested_rounds, mode_config.max_rounds_cap, policy.max_rounds)
     state = ResearchState(
         question=question,
         max_rounds=effective_rounds,
         mode=mode_config.name,
         mode_config=mode_config,
-        budget=ResearchBudget.unlimited(),
+        budget=ResearchBudget.from_policy(policy),
     )
-    # Wire budget into the LLM client so every call auto-records token usage
+    # Wire budget into the LLM client so every call auto-records token & USD usage
     attach_fn = getattr(llm, "attach_budget", None)
     if callable(attach_fn):
         res = attach_fn(state.budget)
         if asyncio.iscoroutine(res):
             res.close()
-    sem = asyncio.Semaphore(settings.extraction_concurrency)
+    max_conc = min(settings.extraction_concurrency, max(1, policy.max_parallel_subagents))
+    sem = asyncio.Semaphore(max_conc)
 
     from core.research.memory import MemoryStore
     memory = MemoryStore(job_id=job_id, llm=llm) if job_id else None
@@ -154,6 +165,8 @@ async def run_research(
     from core.research.planning.plan import create_research_plan
 
     state.brief = await understand_question(question, llm)
+    if approved_sub_questions:
+        state.brief.sub_questions = list(approved_sub_questions)
     state.plan = await create_research_plan(state.brief, llm)
     state.research_plan = state.plan.to_text_summary()
     logger.info(f"Structured Research Plan created with {len(state.plan.search_tracks)} tracks.")
@@ -161,156 +174,323 @@ async def run_research(
     # Category from brief
     state.category = state.brief.question_type.value
 
+    # HITL Plan Approval Gate: pause before spending exploration quota
+    if pause_after_plan:
+        plan_report = ReportOutput(
+            query=question,
+            summary="Research plan ready for approval.",
+            body_md=state.research_plan,
+            citations=[],
+            status="awaiting_approval",
+        )
+        plan_report.plan_data = {
+            "brief": state.brief.to_dict(),
+            "sub_questions": list(state.plan.sub_questions),
+            "search_tracks": [
+                {
+                    "track_id": t.track_id,
+                    "sub_question": t.sub_question,
+                    "focus_areas": t.focus_areas,
+                    "preferred_source_types": t.preferred_source_types,
+                    "is_critical": t.is_critical,
+                }
+                for t in state.plan.search_tracks
+            ],
+            "stopping_conditions": list(state.plan.stopping_conditions),
+            "budget": state.budget.summary(),
+        }
+        return plan_report
+
     # -----------------------------------------------------------------------
-    # Research loop
+    # Research loop (Multi-Agent Supervisor + Parallel Sub-Agents OR Legacy)
     # -----------------------------------------------------------------------
     consecutive_empty_rounds = 0
     _last_search_error: str | None = None
 
-    while not state.is_done:
-        if cancelled and cancelled.is_set():
-            break
+    if use_multi_agent:
+        supervisor = SupervisorAgent(llm)
+        gap_analyzer = GapAnalyzerAgent(llm)
+        dedupe = SharedDedupeGuard()
+        last_gap = None
 
-        # Hard stop on round count
-        if state.current_round > state.max_rounds:
-            break
-
-        # Budget: stop exploring if finalization reserve is threatened
-        if state.budget and state.budget.should_stop_exploring():
-            logger.info(
-                "Budget reserve triggered at round %d — stopping exploration. %s",
-                state.current_round, state.budget.summary()
+        # Use SearchRouter when Tavily/Exa/Deep academic search is configured;
+        # keep `search_searxng` directly when unconfigured so test patches work seamlessly.
+        active_search_fn = search_fn or search_searxng
+        if search_fn is None and (settings.tavily_api_key or settings.exa_api_key or mode_config.name == "deep"):
+            from integrations.search.router import SearchRouter
+            router = SearchRouter.from_config(
+                searxng_url=searxng_url,
+                tavily_api_key=settings.tavily_api_key or None,
+                exa_api_key=settings.exa_api_key or None,
+                include_academic=(mode_config.name == "deep"),
             )
-            break
+            active_search_fn = router.search_compat
 
-        # 1. Coordinator decides next step (round-count guard + quick sanity check)
-        decision = await coordinator_agent.run(state)
-        if decision == "SYNTHESIZE":
-            break
-
-        # 2. Search Agent — date-grounded, plan-aware, query-deduped
-        queries = await search_agent.run(state)
-        llm.search_queries_issued += len(queries)
-        state.queries.extend(queries)
-
-        search_tasks = [search_searxng(q, searxng_url, num_results=5) for q in queries]
-        search_results_nested = await asyncio.gather(*search_tasks, return_exceptions=True)
-
-        urls = []
-        seen = {f.url for f in state.findings}
-        for result_list in search_results_nested:
-            if isinstance(result_list, Exception):
-                _last_search_error = str(result_list)
-                logger.warning(f"Search error: {result_list}")
-                continue
-            if isinstance(result_list, list):
-                for r in result_list:
-                    if r.url not in seen:
-                        urls.append(r.url)
-                        seen.add(r.url)
-
-        # 3. Fetch → Validator → Extractor pipeline
-        async def process_url(url: str):
-            async with sem:
-                page = await fetch_url(url)
-                if not page.success:
-                    return None
-                llm.sources_fetched += 1
-
-                from core.security.content_sanitizer import sanitize_external_content
-                sanitized_text, provenance = sanitize_external_content(
-                    page.text, source_url=url, job_id=job_id, trust_score=getattr(page, "trust_score", 50)
-                )
-                page.text = sanitized_text
-
-                validated_source = await validator_agent.run(page)
-                validated_source.provenance = provenance.to_dict()
-                validated_source.data_label = provenance.data_label.value
-                if validated_source.trust_score < mode_config.min_trust_score:
-                    return None
-
-                findings = await extractor_agent.run(
-                    validated_source, question, state.current_round, memory, mode_config=mode_config
-                )
-                return (validated_source, findings)
-
-        extract_tasks = [process_url(url) for url in urls[:10]]  # cap per-round fetches
-        results = await asyncio.gather(*extract_tasks, return_exceptions=True)
-
-        new_findings: list[Finding] = []
-        new_sources: list[ValidatedSource] = []
-        for r in results:
-            if isinstance(r, tuple):
-                source, findings = r
-                new_sources.append(source)
-                new_findings.extend(findings)
-                for f in findings:
-                    claim_obj = getattr(f, "atomic_claim", None)
-                    if claim_obj is not None:
-                        state.claims.append(claim_obj)
-
-        state.sources.extend(new_sources)
-        state.findings.extend(new_findings)
-
-        # 4. Empty-round guard
-        if not new_findings:
-            consecutive_empty_rounds += 1
-            err_detail = f" (last error: {_last_search_error})" if _last_search_error else ""
-            logger.warning(
-                f"Round {state.current_round}: no new findings "
-                f"({consecutive_empty_rounds} consecutive empty rounds){err_detail}"
+        active_fetch_fn = fetch_url
+        if settings.firecrawl_api_key or settings.crawl4ai_url:
+            from integrations.reader import PageReader
+            reader = PageReader(
+                firecrawl_api_key=settings.firecrawl_api_key or None,
+                crawl4ai_url=settings.crawl4ai_url or None,
+                fallback_fetch_fn=fetch_url,
             )
-            if consecutive_empty_rounds >= max_empty_rounds:
+            active_fetch_fn = reader.read
+
+        while not state.is_done:
+            if cancelled and cancelled.is_set():
+                break
+            if state.current_round > state.max_rounds:
+                break
+            if state.budget and state.budget.should_stop_exploring():
+                logger.info(
+                    "Budget reserve triggered at round %d — stopping exploration. %s",
+                    state.current_round, state.budget.summary()
+                )
+                break
+
+            assignments = supervisor.plan_assignments(state, policy, gap_analysis=last_gap)
+            if not assignments:
+                break
+
+            await publish_job_event(job_id, "subagent.dispatched", {
+                "round": state.current_round,
+                "agents": [{"id": a.agent_id, "role": a.role.value, "track_id": a.track_id} for a in assignments],
+            })
+
+            round_notes, sa_warnings = await supervisor.dispatch_parallel(
+                assignments=assignments,
+                searxng_url=searxng_url,
+                dedupe=dedupe,
+                budget=state.budget,
+                policy=policy,
+                job_id=job_id,
+                min_trust_score=mode_config.min_trust_score,
+                search_fn=active_search_fn,
+                fetch_fn=active_fetch_fn,
+            )
+            state.warnings.extend(sa_warnings)
+            state.notes.extend(round_notes)
+
+            await publish_job_event(job_id, "subagent.completed", {
+                "round": state.current_round,
+                "notes_count": len(round_notes),
+                "budget": state.budget.summary() if state.budget else {},
+            })
+
+            new_sources, new_findings = _notes_to_sources_and_findings(
+                round_notes, round_number=state.current_round
+            )
+            state.sources.extend(new_sources)
+            state.findings.extend(new_findings)
+
+            if not new_findings:
+                consecutive_empty_rounds += 1
+                if consecutive_empty_rounds >= max_empty_rounds:
+                    logger.warning("Multi-agent search dry after %d rounds; stopping early.", consecutive_empty_rounds)
+                    break
+            else:
+                consecutive_empty_rounds = 0
+
+            # Incremental evolving report (bounded sliding window)
+            if new_findings:
+                window_findings = new_findings[-synthesis_window:]
+                try:
+                    state.evolving_report = await synthesizer_agent.synthesize_round(state, window_findings)
+                except (BudgetExhaustedError, QuotaExhaustedError) as exc:
+                    state.warnings.append(f"Incremental synthesis stopped by budget/quota: {exc}")
+                    break
+
+            # Contradiction detection (graceful degradation)
+            if state.budget is None or not state.budget.should_stop_exploring():
+                try:
+                    state.contradictions = await contradiction_agent.run(state)
+                except Exception as exc:
+                    logger.warning("Contradiction detection failed (non-fatal): %s", exc)
+
+            await on_progress(RoundResult(
+                round_number=state.current_round,
+                new_findings=new_findings,
+                total_findings=len(state.findings),
+                progress_pct=int((state.current_round / max(1, effective_rounds)) * 90),
+                sources=new_sources,
+            ))
+
+            # Gap Analyzer decides whether to run another targeted round
+            gap = await gap_analyzer.analyze(state, state.notes, policy)
+            state.gap_history.append(gap)
+            last_gap = gap
+            await publish_job_event(job_id, "gap.analyzed", {
+                "round": state.current_round,
+                "should_continue": gap.should_continue,
+                "reason": gap.reason,
+                "track_coverage": gap.track_coverage,
+            })
+            state.current_round += 1
+
+            if not gap.should_continue:
+                logger.info("GapAnalyzer stopped exploration: %s", gap.reason)
+                break
+    else:
+        while not state.is_done:
+            if cancelled and cancelled.is_set():
+                break
+
+            # Hard stop on round count
+            if state.current_round > state.max_rounds:
+                break
+
+            # Budget: stop exploring if finalization reserve is threatened
+            if state.budget and state.budget.should_stop_exploring():
+                logger.info(
+                    "Budget reserve triggered at round %d — stopping exploration. %s",
+                    state.current_round, state.budget.summary()
+                )
+                break
+
+            # 1. Coordinator decides next step (round-count guard + quick sanity check)
+            try:
+                decision = await coordinator_agent.run(state)
+            except (BudgetExhaustedError, QuotaExhaustedError) as exc:
+                logger.warning("Stopping exploration due to budget/quota limit: %s", exc)
+                state.warnings.append(f"Exploration stopped early: {exc}")
+                break
+            if decision == "SYNTHESIZE":
+                break
+
+            # 2. Search Agent — date-grounded, plan-aware, query-deduped
+            try:
+                queries = await search_agent.run(state)
+            except (BudgetExhaustedError, QuotaExhaustedError) as exc:
+                logger.warning("Stopping exploration during search planning: %s", exc)
+                state.warnings.append(f"Exploration stopped early: {exc}")
+                break
+            llm.search_queries_issued += len(queries)
+            if state.budget:
+                state.budget.record_tool_call(len(queries))
+            state.queries.extend(queries)
+
+            search_tasks = [search_searxng(q, searxng_url, num_results=5) for q in queries]
+            search_results_nested = await asyncio.gather(*search_tasks, return_exceptions=True)
+
+            urls = []
+            seen = {f.url for f in state.findings}
+            for result_list in search_results_nested:
+                if isinstance(result_list, Exception):
+                    _last_search_error = str(result_list)
+                    logger.warning(f"Search error: {result_list}")
+                    continue
+                if isinstance(result_list, list):
+                    for r in result_list:
+                        if r.url not in seen:
+                            urls.append(r.url)
+                            seen.add(r.url)
+
+            # 3. Fetch → Validator → Extractor pipeline
+            async def process_url(url: str):
+                async with sem:
+                    if state.budget and state.budget.should_stop_exploring():
+                        return None
+                    page = await fetch_url(url)
+                    if not page.success:
+                        return None
+                    llm.sources_fetched += 1
+                    if state.budget:
+                        state.budget.record_tool_call(1)
+
+                    from core.security.content_sanitizer import sanitize_external_content
+                    sanitized_text, provenance = sanitize_external_content(
+                        page.text, source_url=url, job_id=job_id, trust_score=getattr(page, "trust_score", 50)
+                    )
+                    page.text = sanitized_text
+
+                    validated_source = await validator_agent.run(page)
+                    validated_source.provenance = provenance.to_dict()
+                    validated_source.data_label = provenance.data_label.value
+                    if validated_source.trust_score < mode_config.min_trust_score:
+                        return None
+
+                    findings = await extractor_agent.run(
+                        validated_source, question, state.current_round, memory, mode_config=mode_config
+                    )
+                    return (validated_source, findings)
+
+            extract_tasks = [process_url(url) for url in urls[:10]]  # cap per-round fetches
+            results = await asyncio.gather(*extract_tasks, return_exceptions=True)
+
+            new_findings: list[Finding] = []
+            new_sources: list[ValidatedSource] = []
+            for r in results:
+                if isinstance(r, tuple):
+                    source, findings = r
+                    new_sources.append(source)
+                    new_findings.extend(findings)
+                    for f in findings:
+                        claim_obj = getattr(f, "atomic_claim", None)
+                        if claim_obj is not None:
+                            state.claims.append(claim_obj)
+
+            state.sources.extend(new_sources)
+            state.findings.extend(new_findings)
+
+            # 4. Empty-round guard
+            if not new_findings:
+                consecutive_empty_rounds += 1
+                err_detail = f" (last error: {_last_search_error})" if _last_search_error else ""
                 logger.warning(
-                    f"Search appears dry — stopping early{err_detail}. "
-                    "Check SearXNG and ensure search engines are reachable."
+                    f"Round {state.current_round}: no new findings "
+                    f"({consecutive_empty_rounds} consecutive empty rounds){err_detail}"
                 )
-                break
-        else:
-            consecutive_empty_rounds = 0
-            _last_search_error = None
+                if consecutive_empty_rounds >= max_empty_rounds:
+                    logger.warning(
+                        f"Search appears dry — stopping early{err_detail}. "
+                        "Check SearXNG and ensure search engines are reachable."
+                    )
+                    break
+            else:
+                consecutive_empty_rounds = 0
+                _last_search_error = None
 
-        # 5. Incremental synthesis — update evolving report each round (sliding window)
-        if new_findings:
-            window_findings = new_findings[-synthesis_window:]
-            state.evolving_report = await synthesizer_agent.synthesize_round(state, window_findings)
+            # 5. Incremental synthesis — update evolving report each round (sliding window)
+            if new_findings:
+                window_findings = new_findings[-synthesis_window:]
+                state.evolving_report = await synthesizer_agent.synthesize_round(state, window_findings)
 
-        # 6. Contradiction detection (graceful degradation)
-        try:
-            state.contradictions = await contradiction_agent.run(state)
-        except Exception as exc:
-            logger.warning(f"Contradiction detection failed (non-fatal): {exc}")
-            state.warnings.append(f"Contradiction detection failed in round {state.current_round}: {exc}")
+            # 6. Contradiction detection (graceful degradation)
+            try:
+                state.contradictions = await contradiction_agent.run(state)
+            except Exception as exc:
+                logger.warning(f"Contradiction detection failed (non-fatal): {exc}")
+                state.warnings.append(f"Contradiction detection failed in round {state.current_round}: {exc}")
 
-        # 7. Challenge / Devil's Advocate stage (falsification & counterevidence)
-        try:
-            new_challenges = await challenge_agent.run(state)
-            if new_challenges:
-                state.challenges.extend(new_challenges)
-                # Seed suggested investigation query into next search round
-                for ch in new_challenges:
-                    if ch.suggested_investigation_query and ch.suggested_investigation_query not in state.queries_used:
-                        state.queries.append(ch.suggested_investigation_query)
-        except Exception as exc:
-            logger.warning(f"ChallengeAgent failed (non-fatal): {exc}")
+            # 7. Challenge / Devil's Advocate stage (falsification & counterevidence)
+            try:
+                new_challenges = await challenge_agent.run(state)
+                if new_challenges:
+                    state.challenges.extend(new_challenges)
+                    # Seed suggested investigation query into next search round
+                    for ch in new_challenges:
+                        if ch.suggested_investigation_query and ch.suggested_investigation_query not in state.queries_used:
+                            state.queries.append(ch.suggested_investigation_query)
+            except Exception as exc:
+                logger.warning(f"ChallengeAgent failed (non-fatal): {exc}")
 
-        # 7. Progress callback — include budget info
-        await on_progress(RoundResult(
-            round_number=state.current_round,
-            new_findings=new_findings,
-            total_findings=len(state.findings),
-            progress_pct=int((state.current_round / effective_rounds) * 90),
-            sources=new_sources,
-        ))
+            # 7. Progress callback — include budget info
+            await on_progress(RoundResult(
+                round_number=state.current_round,
+                new_findings=new_findings,
+                total_findings=len(state.findings),
+                progress_pct=int((state.current_round / effective_rounds) * 90),
+                sources=new_sources,
+            ))
 
-        state.current_round += 1
+            state.current_round += 1
 
-        # 8. LLM-driven stop check (after min_rounds)
-        if state.current_round > min_rounds and state.evolving_report:
-            should_stop = await _should_stop(question, state.evolving_report, state.current_round - 1, effective_rounds, llm)
-            if should_stop:
-                logger.info(f"LLM decided to stop after round {state.current_round - 1}")
-                break
+            # 8. LLM-driven stop check (after min_rounds)
+            if state.current_round > min_rounds and state.evolving_report:
+                should_stop = await _should_stop(question, state.evolving_report, state.current_round - 1, effective_rounds, llm)
+                if should_stop:
+                    logger.info(f"LLM decided to stop after round {state.current_round - 1}")
+                    break
 
     # -----------------------------------------------------------------------
     # Final report
@@ -362,6 +542,14 @@ async def run_research(
 
     try:
         report = await synthesizer_agent.run(state)
+        if not (report.body_md or "").strip():
+            logger.warning("Synthesizer returned empty body_md; using evolving/fallback report")
+            evolving = (state.evolving_report or "").strip()
+            fallback_body = evolving if len(evolving.split()) >= 40 else _fallback_report(question, state.findings)
+            report.body_md = fallback_body
+            if not (report.summary or "").strip():
+                report.summary = f"Research completed with {len(state.findings)} findings."
+            state.warnings.append("Synthesizer returned empty output; used fallback compilation")
     except Exception as exc:
         logger.warning(f"Final synthesis failed; compiling fallback report: {exc}")
         state.warnings.append(f"Synthesizer failed: {exc}; fallback report generated")
@@ -395,6 +583,24 @@ async def run_research(
         if hasattr(report, "status"):
             report.status = "completed_with_warnings"
 
+    # Closed-loop Citation Auditor / Critic (content-hash provenance + 1-pass bounded revision)
+    try:
+        auditor = CitationAuditorAgent(llm)
+        report, audit_report = await auditor.audit_and_revise(state, report)
+        report.audit_report = audit_report.model_dump()
+        await publish_job_event(job_id, "audit.completed", {
+            "groundedness_score": audit_report.groundedness_score,
+            "passed": audit_report.passed,
+            "broken_citations": audit_report.broken_citations,
+        })
+        if not audit_report.passed:
+            state.warnings.append(
+                f"CitationAuditor: groundedness={audit_report.groundedness_score:.2f}, "
+                f"broken={len(audit_report.broken_citations)}"
+            )
+    except Exception as exc:
+        logger.warning(f"CitationAuditorAgent failed (non-fatal): {exc}")
+
     # Final editing (density, flow, redundancy reduction, citation preservation)
     try:
         from core.research.agents.editor import EditorAgent
@@ -422,6 +628,49 @@ async def run_research(
             report.status = "completed_with_warnings"
 
     return report
+
+
+def _notes_to_sources_and_findings(
+    notes: list[ResearchNote],
+    round_number: int,
+) -> tuple[list[ValidatedSource], list[Finding]]:
+    """Convert condensed ResearchNotes into ValidatedSources and Findings for downstream synthesis."""
+    sources: list[ValidatedSource] = []
+    findings: list[Finding] = []
+    seen_urls: set[str] = set()
+
+    for note in notes:
+        combined_facts = list(note.key_facts) + list(note.quantitative_data)
+        if note.counter_evidence:
+            combined_facts.extend(f"[Counter-evidence] {c}" for c in note.counter_evidence)
+        facts_text = "\n".join(combined_facts) if combined_facts else note.summary
+
+        for snip in note.sources:
+            if snip.source_url not in seen_urls:
+                seen_urls.add(snip.source_url)
+                sources.append(
+                    ValidatedSource(
+                        url=snip.source_url,
+                        title=snip.title or snip.source_url,
+                        text=snip.excerpt,
+                        trust_score=snip.trust_score,
+                        flags="None",
+                        provenance={"content_hash": snip.content_hash, "role": note.role.value, "track_id": note.track_id},
+                    )
+                )
+            findings.append(
+                Finding(
+                    url=snip.source_url,
+                    title=snip.title or snip.source_url,
+                    facts=facts_text,
+                    round_number=round_number,
+                    trust_score=snip.trust_score,
+                    rational=f"[{note.role.value} | {note.track_id}]",
+                    evidence=f"[hash:{snip.content_hash}] {snip.excerpt}",
+                    summary=note.summary,
+                )
+            )
+    return sources, findings
 
 
 # ---------------------------------------------------------------------------

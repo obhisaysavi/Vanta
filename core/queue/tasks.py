@@ -54,7 +54,7 @@ async def run_research_job(ctx: dict, job_id: str) -> None:
                             emb = None
                     else:
                         emb = None
-                        
+
                     db.add(Claim(
                         id=f"clm_{uuid.uuid4().hex[:12]}",
                         job_id=job_id,
@@ -76,50 +76,90 @@ async def run_research_job(ctx: dict, job_id: str) -> None:
             job.status = "running"
             job.started_at = datetime.now(timezone.utc)
 
-            # Load transient backend from metadata -- Phase 3
-            # Worker restores encrypted blob into broker; plaintext resolved in gateway only.
-            if job.metadata_json:
-                try:
-                    meta = json.loads(job.metadata_json)
-                    tb = meta.get("transient_backend")
-                    if tb:
-                        from core.llm.types import LLMConfig
-                        from core.security.credentials.broker import restore_from_encrypted_blob
-                        cred_id = meta.get("credential_id") or tb.get("credential_id")
-                        enc_key = tb.get("api_key_encrypted")
-                        if cred_id and enc_key:
-                            enc_bytes = enc_key.encode("utf-8") if isinstance(enc_key, str) else enc_key
-                            await restore_from_encrypted_blob(
-                                credential_id=cred_id,
-                                encrypted_bytes=enc_bytes,
-                                provider=tb.get("provider", "openai"),
-                                model=tb.get("model", "gpt-4o"),
-                                base_url=tb.get("base_url", "https://api.openai.com/v1"),
-                            )
-                            config = LLMConfig(
-                                provider=tb.get("provider", "openai"),
-                                base_url=tb.get("base_url", "https://api.openai.com/v1"),
-                                api_key=None,
-                                model=tb.get("model", "gpt-4o"),
-                                max_concurrent=3,
-                            )
-                            llm = LLMClient(config, credential_id=cred_id, job_id=job_id)
-                        elif enc_key:
-                            from core.security.encryption import decrypt
-                            from core.llm.client import _derive_cred_id
-                            enc_bytes = enc_key.encode("utf-8") if isinstance(enc_key, str) else enc_key
-                            api_key = decrypt(enc_bytes)
-                            config = LLMConfig(
-                                provider=tb.get("provider", "openai"),
-                                base_url=tb.get("base_url", "https://api.openai.com/v1"),
-                                api_key=api_key,
-                                model=tb.get("model", "gpt-4o"),
-                                max_concurrent=3,
-                            )
-                            cred_id = _derive_cred_id(config)
-                            llm = LLMClient(config, credential_id=cred_id, job_id=job_id)
-                except Exception as e:
-                    logger.error(f"Failed to load transient backend: {e}")
+            # Load transient backend from metadata -- Phase 3 + Tiered Model Routing
+            if job.metadata_json:
+                try:
+                    meta = json.loads(job.metadata_json)
+                    tb = meta.get("transient_backend")
+                    if tb:
+                        from core.llm.types import LLMConfig
+                        from core.llm.pricing import default_worker_model
+                        from core.security.credentials.broker import restore_from_encrypted_blob
+                        cred_id = meta.get("credential_id") or tb.get("credential_id")
+                        enc_key = tb.get("api_key_encrypted")
+                        lead_provider = tb.get("provider", "openai")
+                        lead_model = tb.get("model", "gpt-4o")
+                        lead_base_url = tb.get("base_url", "https://api.openai.com/v1")
+                        worker_model = (
+                            tb.get("worker_model")
+                            or meta.get("worker_model")
+                            or default_worker_model(lead_provider, lead_model)
+                        )
+                        if cred_id and enc_key:
+                            enc_bytes = enc_key.encode("utf-8") if isinstance(enc_key, str) else enc_key
+                            await restore_from_encrypted_blob(
+                                credential_id=cred_id,
+                                encrypted_bytes=enc_bytes,
+                                provider=lead_provider,
+                                model=lead_model,
+                                base_url=lead_base_url,
+                            )
+                            config = LLMConfig(
+                                provider=lead_provider,
+                                base_url=lead_base_url,
+                                api_key=None,
+                                model=lead_model,
+                                max_concurrent=3,
+                            )
+                            low_config = (
+                                LLMConfig(
+                                    provider=lead_provider,
+                                    base_url=lead_base_url,
+                                    api_key=None,
+                                    model=worker_model,
+                                    max_concurrent=4,
+                                )
+                                if worker_model != lead_model
+                                else None
+                            )
+                            llm = LLMClient(
+                                config,
+                                low_complexity_config=low_config,
+                                credential_id=cred_id,
+                                job_id=job_id,
+                            )
+                        elif enc_key:
+                            from core.security.encryption import decrypt
+                            from core.llm.client import _derive_cred_id
+                            enc_bytes = enc_key.encode("utf-8") if isinstance(enc_key, str) else enc_key
+                            api_key = decrypt(enc_bytes)
+                            config = LLMConfig(
+                                provider=lead_provider,
+                                base_url=lead_base_url,
+                                api_key=api_key,
+                                model=lead_model,
+                                max_concurrent=3,
+                            )
+                            low_config = (
+                                LLMConfig(
+                                    provider=lead_provider,
+                                    base_url=lead_base_url,
+                                    api_key=api_key,
+                                    model=worker_model,
+                                    max_concurrent=4,
+                                )
+                                if worker_model != lead_model
+                                else None
+                            )
+                            cred_id = _derive_cred_id(config)
+                            llm = LLMClient(
+                                config,
+                                low_complexity_config=low_config,
+                                credential_id=cred_id,
+                                job_id=job_id,
+                            )
+                except Exception as e:
+                    logger.error(f"Failed to load transient backend: {e}")
 
             if not llm:
                 job.status = "failed"
@@ -132,15 +172,29 @@ async def run_research_job(ctx: dict, job_id: str) -> None:
             llm.search_queries_issued = 0
             llm.sources_fetched = 0
 
-
             job_mode = getattr(job, "mode", None)
-            if not job_mode and job.metadata_json:
+            meta_dict = {}
+            if job.metadata_json:
                 try:
                     meta_dict = json.loads(job.metadata_json)
-                    job_mode = meta_dict.get("mode")
+                    if not job_mode:
+                        job_mode = meta_dict.get("mode")
                 except Exception:
-                    pass
+                    meta_dict = {}
             job_mode = job_mode or "research"
+
+            from core.research.schemas import BudgetPolicy
+            budget_policy = None
+            if isinstance(meta_dict.get("budget"), dict):
+                try:
+                    budget_policy = BudgetPolicy(**meta_dict["budget"])
+                except Exception as exc:
+                    logger.warning("Invalid budget policy in job metadata; using mode default: %s", exc)
+            pause_after_plan = (
+                meta_dict.get("auto_approve") is False
+                and not meta_dict.get("plan_approved", False)
+            )
+            approved_sub_questions = meta_dict.get("approved_sub_questions")
 
         report_output = await run_research(
             question=job.query,
@@ -152,7 +206,23 @@ async def run_research_job(ctx: dict, job_id: str) -> None:
             job_id=job_id,
             mode=job_mode,
             synthesis_window=10,
+            budget_policy=budget_policy,
+            pause_after_plan=pause_after_plan,
+            approved_sub_questions=approved_sub_questions,
         )
+
+        # HITL pause: persist plan and await user approval before exploration
+        if getattr(report_output, "status", "") == "awaiting_approval":
+            async with get_db_session() as db:
+                job_row = await db.get(ResearchJob, job_id)
+                if job_row:
+                    job_row.status = "awaiting_approval"
+                    job_row.progress_pct = 15
+                    meta = json.loads(job_row.metadata_json or "{}")
+                    meta["plan"] = getattr(report_output, "plan_data", {"text": report_output.body_md})
+                    job_row.metadata_json = json.dumps(meta)
+            await fire_webhook(job_id, "research.plan_ready")
+            return
 
         async with get_db_session() as db:
             report = Report(
@@ -175,6 +245,7 @@ async def run_research_job(ctx: dict, job_id: str) -> None:
                 try:
                     meta = json.loads(job_row.metadata_json or "{}")
                     meta["warnings"] = warnings
+                    meta["estimated_cost_usd"] = llm.estimated_cost_usd
                     job_row.metadata_json = json.dumps(meta)
                 except Exception:
                     pass
@@ -255,6 +326,7 @@ async def deliver_webhook_job(ctx: dict, url: str, payload: str, signature: str,
             await redis.aclose()
         else:
             logger.error(f"Webhook delivery permanently failed to {url} after 5 attempts.")
+
 
 async def cleanup_audit_log(ctx: dict) -> None:
     from db.models.audit_log import AuditLog
