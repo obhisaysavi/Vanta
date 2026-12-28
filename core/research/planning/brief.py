@@ -17,7 +17,7 @@ from typing import Optional
 
 from core.llm.client import LLMClient
 from core.llm.types import Message as LLMMessage
-from core.research.optimizer import strip_thinking
+from core.research.optimizer import extract_json_payload, strip_thinking
 
 logger = logging.getLogger(__name__)
 
@@ -117,12 +117,9 @@ async def understand_question(question: str, llm: LLMClient) -> ResearchBrief:
 
     try:
         response = await llm.complete(messages, complexity="low", agent_name="QuestionUnderstandingAgent")
-        content = strip_thinking(response.content).strip()
-        if content.startswith("```json"):
-            content = content[7:]
-        if content.endswith("```"):
-            content = content[:-3]
-        parsed = json.loads(content.strip())
+        parsed = extract_json_payload(response.content)
+        if not isinstance(parsed, dict):
+            raise ValueError("Expected JSON object for ResearchBrief")
 
         q_type_str = parsed.get("question_type", "OPEN_ENDED_EXPLORATION").upper()
         try:

@@ -15,7 +15,7 @@ from typing import Optional
 
 from core.llm.client import LLMClient
 from core.llm.types import Message as LLMMessage
-from core.research.optimizer import strip_thinking
+from core.research.optimizer import extract_json_payload, strip_thinking
 from core.research.planning.brief import ResearchBrief
 
 logger = logging.getLogger(__name__)
@@ -147,12 +147,9 @@ async def create_research_plan(brief: ResearchBrief, llm: LLMClient) -> Research
 
     try:
         response = await llm.complete(messages, complexity="low", agent_name="ResearchPlannerAgent")
-        content = strip_thinking(response.content).strip()
-        if content.startswith("```json"):
-            content = content[7:]
-        if content.endswith("```"):
-            content = content[:-3]
-        parsed = json.loads(content.strip())
+        parsed = extract_json_payload(response.content)
+        if not isinstance(parsed, dict):
+            raise ValueError("Expected JSON object for ResearchPlan")
 
         tracks = []
         for i, t in enumerate(parsed.get("search_tracks", [])):

@@ -155,8 +155,15 @@ async def call_openai(messages: list[Message], config: LLMConfig, timeout: int |
             data = response.json()
         break
 
+    msg = data["choices"][0]["message"]
+    content = (msg.get("content") or "").strip()
+    if not content:
+        # Reasoning models (DeepSeek-R1, Nemotron, OpenRouter :free) may emit
+        # output in `reasoning` / `reasoning_content` when `content` is empty.
+        content = (msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
+
     return LLMResponse(
-        content=data["choices"][0]["message"].get("content") or "",
+        content=content,
         model=data.get("model", config.model),
         tokens_in=data.get("usage", {}).get("prompt_tokens", 0),
         tokens_out=data.get("usage", {}).get("completion_tokens", 0),
@@ -168,14 +175,18 @@ async def embed_openai(text: str, config: LLMConfig) -> list[float]:
     if config.api_key:
         headers["Authorization"] = f"Bearer {config.api_key}"
 
+    base = (config.base_url or "https://api.openai.com/v1").rstrip("/")
+    url = base if base.endswith("/embeddings") else f"{base}/embeddings"
+    embed_model = "text-embedding-3-small" if config.provider == "openai" else (config.model or "text-embedding-3-small")
+
     payload = {
-        "model": "text-embedding-3-small",
+        "model": embed_model,
         "input": text,
     }
 
     client = get_http_client()
     response = await client.post(
-        "https://api.openai.com/v1/embeddings",
+        url,
         headers=headers,
         json=payload,
         timeout=30.0,

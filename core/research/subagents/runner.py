@@ -25,7 +25,7 @@ from core.llm.client import LLMClient
 from core.llm.budget import ResearchBudget
 from core.llm.errors import BudgetExhaustedError, QuotaExhaustedError
 from core.llm.types import Message as LLMMessage
-from core.research.optimizer import current_date_context, strip_thinking
+from core.research.optimizer import current_date_context, extract_json_payload, strip_thinking
 from core.research.schemas import (
     EvidenceSnippet,
     ResearchNote,
@@ -115,13 +115,8 @@ Return strictly JSON:
 
 
 def _parse_json_safe(raw: str, fallback):
-    text = strip_thinking(raw or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
-        if text.endswith("```"):
-            text = text[:-3]
     try:
-        return json.loads(text.strip())
+        return extract_json_payload(raw)
     except Exception:
         return fallback
 

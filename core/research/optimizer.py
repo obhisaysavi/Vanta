@@ -223,13 +223,46 @@ def is_low_quality(summary: str) -> bool:
 # ---------------------------------------------------------------------------
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 
 
 def strip_thinking(text: Optional[str]) -> Optional[str]:
-    """Strip <think>...</think> reasoning blocks from LLM output."""
+    """Strip <think>...</think> (and unclosed trailing <think>) blocks from LLM output."""
     if text is None:
         return None
-    return _THINK_RE.sub("", text).strip()
+    cleaned = _THINK_RE.sub("", text).strip()
+    if "<think>" in cleaned.lower():
+        without_unclosed = _UNCLOSED_THINK_RE.sub("", cleaned).strip()
+        # Preserve text inside unclosed <think> if stripping it would leave nothing
+        cleaned = without_unclosed if without_unclosed else re.sub(r"</?think>", "", cleaned, flags=re.IGNORECASE).strip()
+    return cleaned
+
+
+def extract_json_payload(text: Optional[str]):
+    """Robustly extract the first JSON object or array from chatty/reasoning BYOK outputs."""
+    import json
+    cleaned = (strip_thinking(text) or "").strip()
+    if not cleaned:
+        raise ValueError("Empty LLM response")
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z]*\n?", "", cleaned)
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3]
+        cleaned = cleaned.strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+    # Scan for first balanced {...} or [...] block inside surrounding prose
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(cleaned):
+        if ch in "{[":
+            try:
+                obj, _ = decoder.raw_decode(cleaned[idx:])
+                return obj
+            except json.JSONDecodeError:
+                continue
+    raise ValueError("No valid JSON payload found in LLM response")
 
 
 # ---------------------------------------------------------------------------

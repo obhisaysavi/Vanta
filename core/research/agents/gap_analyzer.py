@@ -14,7 +14,7 @@ import re
 from core.llm.client import LLMClient
 from core.llm.errors import BudgetExhaustedError, QuotaExhaustedError
 from core.llm.types import Message as LLMMessage
-from core.research.optimizer import strip_thinking
+from core.research.optimizer import extract_json_payload, strip_thinking
 from core.research.schemas import (
     BudgetPolicy,
     GapAnalysis,
@@ -175,13 +175,8 @@ class GapAnalyzerAgent:
 
 
 def _parse_json(raw: str) -> dict:
-    text = strip_thinking(raw or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z]*\n?", "", text)
-        if text.endswith("```"):
-            text = text[:-3]
     try:
-        val = json.loads(text.strip())
+        val = extract_json_payload(raw)
         return val if isinstance(val, dict) else {}
     except Exception:
         return {}

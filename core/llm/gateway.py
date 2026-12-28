@@ -268,6 +268,18 @@ class LLMGateway:
 
         estimated = req.estimated_input_tokens or _estimate_tokens(req.messages)
 
+        # 2. Rate limit / concurrency reserve
+        # Auto-pace free-tier models (e.g. OpenRouter :free) to prevent 429 burst exhaustion
+        is_free_tier = ":free" in (llm_config.model or "").lower() or (llm_config.model or "").lower().endswith("/free")
+        cred_limits = self._cfg.default_cred_limits
+        if is_free_tier:
+            cred_limits = CredentialLimits(
+                max_rpm=min(cred_limits.max_rpm or 15, 15),
+                max_tpm=cred_limits.max_tpm,
+                max_concurrent=1,
+                rpm_window_seconds=cred_limits.rpm_window_seconds,
+            )
+
         for attempt in range(self._cfg.max_retries + 1):
             req.attempt = attempt
 
@@ -291,7 +303,7 @@ class LLMGateway:
                 provider=provider,
                 job_id=req.job_id,
                 estimated_tokens=estimated,
-                cred_limits=self._cfg.default_cred_limits,
+                cred_limits=cred_limits,
                 job_limits=self._cfg.default_job_limits,
             )
 
