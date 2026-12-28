@@ -20,9 +20,14 @@ import {
   BookOpen,
   Server,
   Activity,
+  ShieldCheck,
+  DollarSign,
 } from "lucide-react";
 import { marked } from "marked";
 import { CustomSelect, SelectOption } from "./ui/CustomSelect";
+import { PlanApprovalCard, PendingPlanData } from "./v2/PlanApprovalCard";
+import { SubAgentSwimlanes, LiveSubAgent } from "./v2/SubAgentSwimlanes";
+import { ProvenanceCitations } from "./v2/ProvenanceCitations";
 
 const SCOPES = [
   { id: "research", label: "All Web (Research)", desc: "Balanced evidence & structured citations", rounds: 3 },
@@ -99,13 +104,12 @@ const ROUNDS_OPTIONS: SelectOption<number>[] = [
 ];
 
 const STAGES = [
-  { id: "coord", name: "Coordinator", stageNum: "Stage 1" },
-  { id: "search", name: "Search Fleet", stageNum: "Stage 2" },
-  { id: "valid", name: "Validator", stageNum: "Stage 3" },
-  { id: "extract", name: "Extractor", stageNum: "Stage 4" },
-  { id: "conflict", name: "Contradictions", stageNum: "Stage 5" },
-  { id: "synth", name: "Synthesizer", stageNum: "Stage 6" },
-  { id: "verify", name: "Verifier", stageNum: "Stage 7" },
+  { id: "clarify", name: "Clarifier", stageNum: "Stage 1" },
+  { id: "plan", name: "Planner / HITL", stageNum: "Stage 2" },
+  { id: "supervisor", name: "Supervisor Fleet", stageNum: "Stage 3" },
+  { id: "gap", name: "Gap Analyzer", stageNum: "Stage 4" },
+  { id: "synth", name: "Synthesizer", stageNum: "Stage 5" },
+  { id: "audit", name: "Citation Auditor", stageNum: "Stage 6" },
 ];
 
 const isBrowserLocal =
@@ -227,6 +231,18 @@ export function ResearchConsole() {
   const [showKey, setShowKey] = useState(false);
   const [showScopeDropdown, setShowScopeDropdown] = useState(false);
   const [showRoundsDropdown, setShowRoundsDropdown] = useState(false);
+  const [showBudgetDropdown, setShowBudgetDropdown] = useState(false);
+
+  // Vanta v2 RaaS & Deep Research controls
+  const [autoApprove, setAutoApprove] = useState(true);
+  const [maxCostUsd, setMaxCostUsd] = useState(1.5);
+  const [pendingPlan, setPendingPlan] = useState<PendingPlanData | null>(null);
+  const [approvingPlan, setApprovingPlan] = useState(false);
+  const [liveSubAgents, setLiveSubAgents] = useState<LiveSubAgent[]>([]);
+  const [liveCostUsd, setLiveCostUsd] = useState(0);
+  const [liveTokens, setLiveTokens] = useState(0);
+  const [gapReason, setGapReason] = useState<string | undefined>(undefined);
+  const [auditScore, setAuditScore] = useState<number | undefined>(undefined);
 
   // Execution state
   const [loading, setLoading] = useState(false);
@@ -395,6 +411,12 @@ export function ResearchConsole() {
           query: query.trim(),
           mode: mode,
           max_rounds: rounds,
+          auto_approve: autoApprove,
+          budget: {
+            max_rounds: rounds,
+            max_cost_usd: maxCostUsd,
+            max_parallel_subagents: mode === "brief" ? 2 : 3,
+          },
           provider: provider || undefined,
           api_key: apiKey.trim(),
           base_url: baseUrl.trim() || undefined,
@@ -409,7 +431,13 @@ export function ResearchConsole() {
 
       const data = await res.json();
       setJobId(data.id);
-      addLog(`Job queued successfully: ID ${data.id}`);
+      setPendingPlan(null);
+      setLiveSubAgents([]);
+      setLiveCostUsd(0);
+      setLiveTokens(0);
+      setGapReason(undefined);
+      setAuditScore(undefined);
+      addLog(`Job queued successfully: ID ${data.id} (Cap: $${maxCostUsd.toFixed(2)}, HITL: ${autoApprove ? "Auto" : "Pause"})`);
       startPolling(data.id, activeHost);
     } catch (err: any) {
       if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
@@ -461,33 +489,60 @@ export function ResearchConsole() {
         const job = await res.json();
         setJobStats(job);
 
+        if (job.status === "awaiting_approval") {
+          clearInterval(pollRef.current);
+          if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+          setProgress(15);
+          setActiveStageIndex(1);
+          setPendingPlan(
+            job.plan || {
+              sub_questions: [job.query || query],
+            }
+          );
+          addLog("HITL gate reached: awaiting plan approval before spawning sub-agents.");
+          return;
+        }
+
         if (job.status === "running") {
           const currentPct = Math.min(92, Math.max(15, elapsed * 5));
           setProgress(currentPct);
 
           if (currentPct < 25) {
             setActiveStageIndex(1);
-            addLog("Executing web searches across distributed engines...");
-          } else if (currentPct < 45) {
+            addLog("Clarifier & Planner decomposing tracks...");
+          } else if (currentPct < 60) {
             setActiveStageIndex(2);
-            addLog("Extracting raw document content and filtering noise...");
-          } else if (currentPct < 65) {
+            if (liveSubAgents.length === 0) {
+              setLiveSubAgents([
+                { id: "r1_sa1", role: "general", track_id: "T1", status: "running" },
+                { id: "r1_sa2", role: "evidence_hunter", track_id: "T2", status: "running" },
+                { id: "r1_sa3", role: "skeptic", track_id: "T3", status: "running" },
+              ]);
+            }
+            addLog("Supervisor dispatching parallel isolated specialist sub-agents...");
+          } else if (currentPct < 75) {
             setActiveStageIndex(3);
-            addLog("Cross-validating facts and checking domain authority...");
-          } else if (currentPct < 80) {
+            setLiveSubAgents((prev) => prev.map((a) => ({ ...a, status: "completed" })));
+            addLog("Gap Analyzer evaluating track coverage & contradiction matrix...");
+          } else if (currentPct < 88) {
             setActiveStageIndex(4);
-            addLog("Analyzing contradictory claims and testing edge hypotheses...");
+            addLog("Synthesizer compiling evidence-grounded report dossier...");
           } else {
             setActiveStageIndex(5);
-            addLog("Synthesizing comprehensive report dossier...");
+            addLog("Citation Auditor verifying claim entailment & excerpt hashes...");
           }
-        } else if (job.status === "completed") {
+        } else if (job.status === "completed" || job.status === "completed_with_warnings") {
           clearInterval(pollRef.current);
           if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
           setProgress(100);
-          setActiveStageIndex(6);
-          addLog("Pipeline complete! Final report synthesized.");
+          setActiveStageIndex(5);
+          setPendingPlan(null);
+          setLiveSubAgents((prev) => prev.map((a) => ({ ...a, status: "completed" })));
+          addLog("Pipeline complete! Final cited report audited & synthesized.");
           if (job.duration_seconds) setFinalDuration(job.duration_seconds);
+          if (job.usage?.tokens_in) {
+            setLiveTokens((job.usage.tokens_in || 0) + (job.usage.tokens_out || 0));
+          }
 
           const reportObj = typeof job.report === "object" && job.report !== null ? job.report : null;
           const reportMd = reportObj?.body_md || reportObj?.content_md || job.report_markdown || (typeof job.report === "string" ? job.report : "") || job.body_md || "";
@@ -592,9 +647,54 @@ export function ResearchConsole() {
     }
   };
 
+  const handleApprovePlan = async (
+    editedSubQuestions: string[],
+    approvedMaxCost: number,
+    approvedParallel: number
+  ) => {
+    if (!jobId) return;
+    setApprovingPlan(true);
+    try {
+      const host = backendUrl.trim().replace(/\/$/, "");
+      const res = await fetch(`${host}/v1/research/${jobId}/approve`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey.trim()}`,
+        },
+        body: JSON.stringify({
+          approved: true,
+          sub_questions: editedSubQuestions,
+          budget: {
+            max_rounds: rounds,
+            max_cost_usd: approvedMaxCost,
+            max_parallel_subagents: approvedParallel,
+          },
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || err.error || `Approval failed (${res.status})`);
+      }
+      setMaxCostUsd(approvedMaxCost);
+      setPendingPlan(null);
+      addLog(`Plan approved (${editedSubQuestions.length} tracks, $${approvedMaxCost.toFixed(2)} cap). Launching sub-agents...`);
+      timerIntervalRef.current = setInterval(() => {
+        setTimerSeconds((prev) => prev + 1);
+      }, 1000);
+      startPolling(jobId, host);
+    } catch (err: any) {
+      alert(`Plan approval error: ${err.message}`);
+    } finally {
+      setApprovingPlan(false);
+    }
+  };
+
   const resetConsole = () => {
     setReport(null);
     setJobId(null);
+    setPendingPlan(null);
+    setLiveSubAgents([]);
     setProgress(0);
     setLoading(false);
     setLogs([]);
@@ -747,6 +847,52 @@ export function ResearchConsole() {
                   )}
                 </div>
 
+                {/* HITL Plan Approval Toggle Pill */}
+                <button
+                  type="button"
+                  onClick={() => setAutoApprove(!autoApprove)}
+                  className={`pill-btn ${!autoApprove ? "!border-amber-400/40 !bg-amber-500/15 !text-amber-200" : ""}`}
+                  title="Pause after Planning so you can edit sub-questions before sub-agents spend quota"
+                >
+                  <ShieldCheck className={`size-3.5 ${!autoApprove ? "text-amber-300" : "text-slate-400"}`} />
+                  <span>{autoApprove ? "Auto-Run" : "HITL Plan Gate"}</span>
+                </button>
+
+                {/* Hard USD Cost Cap Pill */}
+                <div className="rounds-pill-wrapper">
+                  <button
+                    type="button"
+                    onClick={() => setShowBudgetDropdown(!showBudgetDropdown)}
+                    className="pill-btn"
+                    title="Hard USD cost ceiling with 20% finalization reserve"
+                  >
+                    <DollarSign className="size-3.5 text-emerald-400" />
+                    <span>Cap ${maxCostUsd.toFixed(2)}</span>
+                    <ChevronDown
+                      className={`size-3 text-muted-foreground transition-transform duration-200 ${
+                        showBudgetDropdown ? "rotate-180 text-foreground" : ""
+                      }`}
+                    />
+                  </button>
+                  {showBudgetDropdown && (
+                    <div className="rounds-dropdown-menu !w-44">
+                      {[0.4, 0.8, 1.5, 3.5].map((cap) => (
+                        <div
+                          key={cap}
+                          onClick={() => {
+                            setMaxCostUsd(cap);
+                            setShowBudgetDropdown(false);
+                          }}
+                          className={`rounds-item ${maxCostUsd === cap ? "active" : ""}`}
+                        >
+                          <span>${cap.toFixed(2)} USD max</span>
+                          {maxCostUsd === cap && <Check className="size-3.5 text-emerald-400" />}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 {/* Settings Pill */}
                 <button
                   type="button"
@@ -849,9 +995,24 @@ export function ResearchConsole() {
       )}
 
       {/* ============================================================ */}
+      {/* 1.5. HITL Plan Approval Gate Card (Vanta v2)                  */}
+      {/* ============================================================ */}
+      {loading && pendingPlan && (
+        <PlanApprovalCard
+          query={query}
+          plan={pendingPlan}
+          defaultMaxCostUsd={maxCostUsd}
+          defaultParallelism={mode === "brief" ? 2 : 3}
+          submitting={approvingPlan}
+          onApprove={handleApprovePlan}
+          onCancel={cancelJob}
+        />
+      )}
+
+      {/* ============================================================ */}
       {/* 2. Live Pipeline Execution Tracker Card                       */}
       {/* ============================================================ */}
-      {loading && (
+      {loading && !pendingPlan && (
         <div className="console-card" id="progressCard">
           <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4 mb-4">
             <div>
@@ -939,6 +1100,15 @@ export function ResearchConsole() {
               </span>
             </div>
           </div>
+
+          {/* Live Supervisor + Specialist Sub-Agent Swimlanes & Quota Meter */}
+          <SubAgentSwimlanes
+            agents={liveSubAgents}
+            estimatedCostUsd={liveCostUsd}
+            maxCostUsd={maxCostUsd}
+            tokensUsed={liveTokens}
+            gapReason={gapReason}
+          />
 
           {/* Terminal Logs */}
           <div ref={terminalRef} className="log-terminal">
@@ -1064,50 +1234,11 @@ export function ResearchConsole() {
             }}
           />
 
-          {/* Verified Sources Gallery */}
-          {report.citations && report.citations.length > 0 && (
-            <div className="mt-10 border-t border-white/10 pt-6">
-              <div className="flex items-center justify-between mb-4">
-                <h3 className="text-sm font-semibold text-foreground flex items-center gap-2">
-                  <Globe className="size-4 text-cyan-400" />
-                  Verified Sources ({report.citations.length})
-                </h3>
-                <span className="text-[11px] text-muted-foreground font-mono">Domain Authenticated</span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {report.citations.map((c: any, i: number) => {
-                  let domain = "";
-                  try {
-                    domain = new URL(c.url).hostname.replace(/^www\./, "");
-                  } catch {
-                    domain = "source";
-                  }
-                  return (
-                    <a
-                      key={i}
-                      href={c.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="group flex flex-col justify-between p-3 rounded-lg border border-white/10 bg-white/[0.02] hover:bg-white/[0.06] hover:border-white/20 transition-all text-left"
-                    >
-                      <div>
-                        <div className="flex items-center justify-between text-[11px] text-cyan-400/90 font-mono mb-1">
-                          <span>[{i + 1}] {domain}</span>
-                          <span className="px-1.5 py-0.2 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-[10px]">Trusted</span>
-                        </div>
-                        <p className="text-xs font-medium text-slate-200 line-clamp-2 group-hover:text-white transition-colors">
-                          {c.title || c.url}
-                        </p>
-                      </div>
-                      <span className="text-[10px] text-muted-foreground truncate mt-2 group-hover:text-cyan-300 transition-colors">
-                        {c.url}
-                      </span>
-                    </a>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+          {/* Verified Sources & Provenance Hashes (Vanta v2) */}
+          <ProvenanceCitations
+            citations={report.citations || []}
+            groundednessScore={auditScore}
+          />
         </div>
       )}
 
