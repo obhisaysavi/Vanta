@@ -223,10 +223,10 @@ export function SakuraDitherPanel({
 
       {/* Asymmetric Editorial Typography (Exact Swiss Minimalist Composition) */}
       <div className="relative z-10 h-full w-full">
-        {/* Upper-left anchor (mirrors "japan aura") */}
+        {/* Upper-left anchor — tucked close to the upper sakura cluster */}
         <div
           data-ui-surface="true"
-          className="absolute left-[10%] sm:left-[15%] top-[20%] max-w-[240px]"
+          className="absolute left-[10%] sm:left-[43%] top-[20%] max-w-[230px]"
         >
           <p
             className={`text-sm sm:text-[15px] font-medium tracking-[-0.01em] ${
@@ -269,8 +269,8 @@ export function SakuraDitherPanel({
           </div>
         </div>
 
-        {/* Upper-right caption (mirrors top-right sakura text) */}
-        <div className="absolute right-[8%] sm:right-[14%] top-[10%] max-w-[220px] text-left">
+        {/* Upper-right caption — right above the top blossom */}
+        <div className="absolute right-[8%] sm:right-[17%] top-[9%] max-w-[220px] text-left">
           <p
             className={`text-xs sm:text-[13.5px] leading-[1.45] ${
               isDark ? "text-slate-200" : "text-slate-800"
@@ -284,8 +284,8 @@ export function SakuraDitherPanel({
           </p>
         </div>
 
-        {/* Mid-center-left caption (mirrors middle vanilla-like smell caption) */}
-        <div className="absolute left-[10%] sm:left-[38%] top-[44%] max-w-[235px]">
+        {/* Mid-center-left caption — nestled right beside the branch */}
+        <div className="absolute left-[10%] sm:left-[50%] top-[43%] max-w-[230px]">
           <p
             className={`text-xs sm:text-[13.5px] leading-[1.45] ${
               isDark ? "text-slate-200" : "text-slate-800"
@@ -299,8 +299,8 @@ export function SakuraDitherPanel({
           </p>
         </div>
 
-        {/* Bottom-right caption (mirrors Prunus subgenus Cerasus caption) */}
-        <div className="absolute right-[8%] sm:right-[14%] bottom-[10%] max-w-[225px]">
+        {/* Bottom-right caption — right beneath the lower blossoms */}
+        <div className="absolute right-[8%] sm:right-[16%] bottom-[8%] max-w-[225px]">
           <p
             className={`text-xs sm:text-[13.5px] leading-[1.45] ${
               isDark ? "text-slate-200" : "text-slate-800"
@@ -314,13 +314,13 @@ export function SakuraDitherPanel({
           </p>
         </div>
 
-        {/* Bottom-left clean arrow button to launch directly to the console */}
+        {/* Launch arrow — aligned with upper anchor, close to lower branch */}
         <button
           type="button"
           onClick={onLaunchConsole}
           data-ui-surface="true"
           aria-label="Launch research console"
-          className={`group absolute left-[10%] sm:left-[15%] bottom-[10%] inline-flex items-center gap-3 text-xs font-mono tracking-wide cursor-pointer transition-opacity hover:opacity-100 ${
+          className={`group absolute left-[10%] sm:left-[43%] bottom-[10%] inline-flex items-center gap-3 text-xs font-mono tracking-wide cursor-pointer transition-opacity hover:opacity-100 ${
             isDark ? "text-slate-300 opacity-85" : "text-slate-700 opacity-85"
           }`}
         >
