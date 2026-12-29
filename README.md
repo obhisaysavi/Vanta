@@ -8,7 +8,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.111-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![License](https://img.shields.io/badge/License-MIT-6366f1?style=flat-square)](LICENSE)
 
-[Web Console](https://vanta-hazel.vercel.app/console) • [Architecture](docs/architecture.md) • [Deployment](docs/deployment.md)
+[Live Web App](https://obhisaysavi.github.io/Vanta/) • [Architecture](docs/architecture.md) • [Deployment](docs/deployment.md)
 
 </div>
 
