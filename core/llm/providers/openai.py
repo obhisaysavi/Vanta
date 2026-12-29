@@ -73,13 +73,18 @@ async def call_openai(messages: list[Message], config: LLMConfig, timeout: int |
         headers["Authorization"] = f"Bearer {config.api_key}"
 
     if config.provider == "openrouter":
-        headers["HTTP-Referer"] = "https://github.com/deepresearch"
+        headers["HTTP-Referer"] = "https://github.com/obhisaysavi/Vanta"
         headers["X-Title"] = "Vanta"
 
     payload: dict = {
         "model": config.model,
         "messages": [{"role": m.role, "content": m.content} for m in messages],
     }
+
+    if config.provider == "openrouter":
+        # Keep reasoning effort low on OpenRouter so free/reasoning models finish
+        # thinking quickly and emit the complete final answer in `message.content`.
+        payload["reasoning"] = {"effort": "low"}
 
     if not _omit_temperature(config.model) and config.temperature is not None:
         payload["temperature"] = config.temperature
@@ -158,9 +163,11 @@ async def call_openai(messages: list[Message], config: LLMConfig, timeout: int |
     msg = data["choices"][0]["message"]
     content = (msg.get("content") or "").strip()
     if not content:
-        # Reasoning models (DeepSeek-R1, Nemotron, OpenRouter :free) may emit
-        # output in `reasoning` / `reasoning_content` when `content` is empty.
-        content = (msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
+        # Only fall back to `reasoning` if it contains a structured JSON payload;
+        # never leak raw internal chain-of-thought monologue as a final Markdown report.
+        reasoning_text = (msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
+        if reasoning_text and ("{" in reasoning_text or "[" in reasoning_text):
+            content = reasoning_text
 
     return LLMResponse(
         content=content,

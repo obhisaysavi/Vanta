@@ -43,6 +43,21 @@ const SUGGESTIONS = [
   "State of small modular nuclear reactors",
 ];
 
+type ResearchModeId = "brief" | "research" | "study" | "deep";
+
+const MODES: { id: ResearchModeId; label: string; defaultRounds: number; hint: string }[] = [
+  { id: "brief", label: "Brief", defaultRounds: 1, hint: "Quick BLUF summary" },
+  { id: "research", label: "Research", defaultRounds: 2, hint: "Balanced cited report" },
+  { id: "study", label: "Feynman", defaultRounds: 2, hint: "First-principles guide + quiz" },
+  { id: "deep", label: "Deep", defaultRounds: 3, hint: "Exhaustive multi-round dive" },
+];
+
+const ROUND_OPTIONS = [
+  { value: 1, label: "1R · Quick", quota: "Low quota" },
+  { value: 2, label: "2R · Standard", quota: "Medium quota" },
+  { value: 3, label: "3R · Deep", quota: "High quota" },
+];
+
 function getTimeGreetingPrefix(): string {
   const hour = new Date().getHours();
   if (hour >= 5 && hour < 12) return "Morning,";
@@ -73,6 +88,8 @@ export function VantaPondApp() {
   });
 
   const [query, setQuery] = useState("");
+  const [mode, setMode] = useState<ResearchModeId>("research");
+  const [rounds, setRounds] = useState<number>(2);
   const [isTyping, setIsTyping] = useState(false);
   const [scrollProgress, setScrollProgress] = useState(0);
   const [greetingPrefix] = useState(getTimeGreetingPrefix);
@@ -216,7 +233,8 @@ export function VantaPondApp() {
         },
         body: JSON.stringify({
           query: q,
-          mode: "research",
+          mode,
+          max_rounds: rounds,
           api_key: apiKey.trim(),
           model: modelName.trim() || undefined,
         }),
@@ -484,28 +502,85 @@ export function VantaPondApp() {
                 }`}
               />
 
-              <div className="mt-3 flex items-center justify-between pt-1">
-                <span
-                  className={`font-mono text-xs select-none ${
-                    isDark ? "text-slate-500" : "text-slate-400"
-                  }`}
-                >
-                  esc clear · ↵ ask
-                </span>
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-black/[0.06] dark:border-white/[0.06]">
+                {/* Minimal Mode & Rounds Controls (Quota-Aware) */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div
+                    role="group"
+                    aria-label="Research mode"
+                    className={`inline-flex items-center rounded-full p-0.5 text-[11px] ${
+                      isDark ? "bg-white/[0.05]" : "bg-slate-900/[0.04]"
+                    }`}
+                  >
+                    {MODES.map((m) => {
+                      const active = mode === m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          title={m.hint}
+                          onClick={() => {
+                            setMode(m.id);
+                            setRounds(m.defaultRounds);
+                          }}
+                          className={`rounded-full px-2.5 py-1 font-medium transition-colors cursor-pointer ${
+                            active
+                              ? isDark
+                                ? "bg-white text-slate-950"
+                                : "bg-slate-900 text-white"
+                              : isDark
+                              ? "text-slate-400 hover:text-slate-100"
+                              : "text-slate-500 hover:text-slate-900"
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      );
+                    })}
+                  </div>
 
-                <button
-                  type="button"
-                  onClick={() => startResearch()}
-                  disabled={!query.trim()}
-                  aria-label="Start deep research"
-                  className={`flex size-9 items-center justify-center rounded-full transition-all cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
-                    isDark
-                      ? "bg-white text-slate-950 hover:bg-slate-200"
-                      : "bg-slate-900 text-white hover:bg-slate-800"
-                  }`}
-                >
-                  <ArrowUp className="size-4" />
-                </button>
+                  <select
+                    aria-label="Research rounds and quota depth"
+                    value={rounds}
+                    onChange={(e) => setRounds(Number(e.target.value))}
+                    title="More rounds = deeper research & higher token/quota usage"
+                    className={`rounded-full border px-2.5 py-1 text-[11px] font-mono outline-none cursor-pointer transition-colors ${
+                      isDark
+                        ? "border-white/12 bg-slate-900/90 text-slate-300 hover:border-white/25"
+                        : "border-slate-900/12 bg-white text-slate-600 hover:border-slate-900/25"
+                    }`}
+                  >
+                    {ROUND_OPTIONS.map((r) => (
+                      <option key={r.value} value={r.value}>
+                        {r.label} ({r.quota})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex items-center gap-3 ml-auto">
+                  <span
+                    className={`hidden sm:inline font-mono text-[11px] select-none ${
+                      isDark ? "text-slate-500" : "text-slate-400"
+                    }`}
+                  >
+                    esc · ↵
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => startResearch()}
+                    disabled={!query.trim()}
+                    aria-label="Start deep research"
+                    className={`flex size-9 items-center justify-center rounded-full transition-all cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${
+                      isDark
+                        ? "bg-white text-slate-950 hover:bg-slate-200"
+                        : "bg-slate-900 text-white hover:bg-slate-800"
+                    }`}
+                  >
+                    <ArrowUp className="size-4" />
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -687,10 +762,10 @@ export function VantaPondApp() {
             </div>
 
             <div
-              className={`mt-6 space-y-4 text-sm sm:text-[15px] leading-relaxed [&_h1]:text-xl [&_h1]:font-semibold [&_h2]:text-lg [&_h2]:font-semibold [&_h2]:mt-6 [&_h3]:font-semibold [&_h3]:mt-4 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_a]:underline ${
+              className={`mt-6 space-y-4 text-sm sm:text-[15px] leading-relaxed [&_h1]:text-2xl [&_h1]:font-semibold [&_h1]:tracking-tight [&_h2]:text-lg [&_h2]:font-semibold [&_h2]:mt-7 [&_h2]:pb-1.5 [&_h2]:border-b [&_h3]:text-base [&_h3]:font-semibold [&_h3]:mt-5 [&_p]:leading-7 [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:space-y-1.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_ol]:space-y-1.5 [&_blockquote]:border-l-2 [&_blockquote]:pl-4 [&_blockquote]:italic [&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:p-2 [&_th]:text-left [&_td]:border [&_td]:p-2 [&_a]:underline ${
                 isDark
-                  ? "text-slate-200 [&_a]:text-orange-300"
-                  : "text-slate-800 [&_a]:text-orange-700"
+                  ? "text-slate-200 [&_h2]:border-white/10 [&_blockquote]:border-white/25 [&_th]:border-white/15 [&_td]:border-white/10 [&_a]:text-orange-300"
+                  : "text-slate-800 [&_h2]:border-slate-200 [&_blockquote]:border-slate-300 [&_th]:border-slate-300 [&_th]:bg-slate-50 [&_td]:border-slate-200 [&_a]:text-orange-700"
               }`}
               dangerouslySetInnerHTML={{
                 __html: (marked.parse(report.body_md || "") as string) || "",

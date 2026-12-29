@@ -55,9 +55,23 @@ def _is_safe_url(url: str) -> bool:
 
 
 def _extract_text_from_html(html: str) -> tuple[str, str]:
-    """Fast stdlib HTML text extractor avoiding heavyweight headless browsers."""
+    """Extract main article content using Trafilatura (if installed), else fast stdlib extractor."""
     title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
-    title = title_match.group(1).strip() if title_match else ""
+    title = " ".join(title_match.group(1).split()) if title_match else ""
+
+    # Prefer Trafilatura (open-source main-content extractor) when available
+    try:
+        import trafilatura
+        extracted = trafilatura.extract(
+            html,
+            include_comments=False,
+            include_tables=True,
+            no_fallback=False,
+        )
+        if extracted and len(extracted.strip()) >= 180:
+            return title, extracted.strip()
+    except Exception:
+        pass
 
     # Strip non-content blocks
     cleaned = re.sub(
