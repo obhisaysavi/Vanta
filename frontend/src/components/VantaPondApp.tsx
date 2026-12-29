@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
+  ArrowDown,
   Sun,
   Moon,
   KeyRound,
@@ -14,9 +15,15 @@ import {
   RotateCcw,
   ExternalLink,
   Loader2,
+  Globe,
 } from "lucide-react";
 import { marked } from "marked";
 import { KoiPondCanvas, PondTheme } from "./KoiPondCanvas";
+
+const GITHUB_URL = "https://github.com/obhisaysavi/Vanta";
+const PORTFOLIO_URL =
+  (typeof import.meta !== "undefined" && import.meta.env?.VITE_PORTFOLIO_URL) ||
+  "https://obhisaysavi.vercel.app";
 
 const isBrowserLocal =
   typeof window !== "undefined" &&
@@ -36,6 +43,22 @@ const SUGGESTIONS = [
   "How PostgreSQL MVCC prevents wraparound",
   "State of small modular nuclear reactors",
 ];
+
+const ASCII_LOGO = [
+  "█   █  ███  █   █ █████  ███ ",
+  "█   █ █   █ ██  █   █   █   █",
+  " █ █  █████ █ █ █   █   █████",
+  " █ █  █   █ █  ██   █   █   █",
+  "  █   █   █ █   █   █   █   █",
+].join("\n");
+
+function getTimeGreetingPrefix(): string {
+  const hour = new Date().getHours();
+  if (hour >= 5 && hour < 12) return "Morning,";
+  if (hour >= 12 && hour < 17) return "Afternoon,";
+  if (hour >= 17 && hour < 22) return "Evening,";
+  return "Good night,";
+}
 
 interface CitationItem {
   url: string;
@@ -60,10 +83,14 @@ export function VantaPondApp() {
 
   const [query, setQuery] = useState("");
   const [isTyping, setIsTyping] = useState(false);
+  const [scrollProgress, setScrollProgress] = useState(0);
+  const [greetingPrefix] = useState(getTimeGreetingPrefix);
+
   const typingTimerRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const chatSectionRef = useRef<HTMLElement | null>(null);
 
-  // Simple BYOK settings (kept out of the way in a minimal modal)
+  // Minimal BYOK settings modal
   const [showSettings, setShowSettings] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [apiKey, setApiKey] = useState(() =>
@@ -78,7 +105,7 @@ export function VantaPondApp() {
       : DEFAULT_API_BASE
   );
 
-  // Research state
+  // Research execution state
   const [loading, setLoading] = useState(false);
   const [jobId, setJobId] = useState<string | null>(null);
   const [stageText, setStageText] = useState("Planning research tracks…");
@@ -97,6 +124,30 @@ export function VantaPondApp() {
     localStorage.setItem("vanta_theme", theme);
   }, [theme]);
 
+  // Smooth GPU-composited scroll progress (0 = top intro panel, 1 = chat pond panel)
+  useEffect(() => {
+    let ticking = false;
+    const updateScroll = () => {
+      const vh = Math.max(1, window.innerHeight);
+      const p = Math.max(0, Math.min(1, window.scrollY / (vh * 0.85)));
+      setScrollProgress(p);
+      ticking = false;
+    };
+    const onScroll = () => {
+      if (!ticking) {
+        ticking = true;
+        requestAnimationFrame(updateScroll);
+      }
+    };
+    updateScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", updateScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", updateScroll);
+    };
+  }, []);
+
   useEffect(() => {
     return () => {
       if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current);
@@ -104,6 +155,11 @@ export function VantaPondApp() {
       if (timerRef.current) window.clearInterval(timerRef.current);
     };
   }, []);
+
+  const scrollToChat = () => {
+    chatSectionRef.current?.scrollIntoView({ behavior: "smooth" });
+    setTimeout(() => textareaRef.current?.focus({ preventScroll: true }), 550);
+  };
 
   const handleQueryChange = (val: string) => {
     setQuery(val);
@@ -216,7 +272,7 @@ export function VantaPondApp() {
             setErrorMsg(job.error || "Research stopped before completion.");
           }
         } catch {
-          // Keep polling on transient network blip
+          // Keep polling on transient error
         }
       }, 2000);
     } catch (err: any) {
@@ -249,7 +305,7 @@ export function VantaPondApp() {
     setErrorMsg(null);
     setQuery("");
     setIsTyping(false);
-    setTimeout(() => textareaRef.current?.focus(), 60);
+    scrollToChat();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -291,28 +347,35 @@ export function VantaPondApp() {
   const formatElapsed = (sec: number) =>
     sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${sec % 60}s`;
 
+  // Smooth scroll-driven transform & opacity values
+  const showIntroPanel = !loading && !report;
+  const introOpacity = Math.max(0, 1 - scrollProgress * 1.35);
+  const introTranslateY = -scrollProgress * 44;
+  const chatOpacity = showIntroPanel ? Math.min(1, 0.15 + scrollProgress * 1.1) : 1;
+  const chatTranslateY = showIntroPanel ? (1 - scrollProgress) * 34 : 0;
+
   return (
     <div
       className={`relative min-h-screen w-full transition-colors duration-300 ${
         isDark ? "text-slate-100" : "text-slate-900"
       }`}
     >
-      {/* Pure Canvas 2D Generative ASCII Koi Pond */}
+      {/* Persistent Canvas 2D ASCII Koi Pond */}
       <KoiPondCanvas theme={theme} isTyping={isTyping} clearCenter={loading || Boolean(report)} />
 
-      {/* Minimal Top Bar */}
+      {/* Fixed Minimal Top Bar */}
       <header
         data-ui-surface="true"
-        className="relative z-20 mx-auto flex h-16 max-w-5xl items-center justify-between px-6"
+        className="fixed top-0 left-0 right-0 z-30 mx-auto flex h-16 max-w-5xl items-center justify-between px-6"
       >
         <button
           type="button"
-          onClick={resetAll}
-          className={`text-lg font-semibold tracking-tight cursor-pointer transition-opacity hover:opacity-75 ${
+          onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
+          className={`font-pixel text-sm tracking-wider cursor-pointer transition-opacity hover:opacity-75 ${
             isDark ? "text-white" : "text-slate-900"
           }`}
         >
-          Vanta
+          VANTA
         </button>
 
         <div className="flex items-center gap-2">
@@ -320,19 +383,16 @@ export function VantaPondApp() {
             type="button"
             onClick={() => setShowSettings(true)}
             aria-label="API Key Settings"
-            title={apiKey ? "API Key Configured" : "Add API Key"}
             className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium backdrop-blur-md transition-colors cursor-pointer ${
               isDark
-                ? "border-white/15 bg-slate-900/70 text-slate-200 hover:bg-slate-800/80"
-                : "border-slate-900/10 bg-white/80 text-slate-700 hover:bg-white"
+                ? "border-white/15 bg-slate-900/75 text-slate-200 hover:bg-slate-800/85"
+                : "border-slate-900/10 bg-white/85 text-slate-700 hover:bg-white"
             }`}
           >
             <KeyRound className="size-3.5" />
             <span>{apiKey ? "Key Ready" : "API Key"}</span>
             <span
-              className={`size-1.5 rounded-full ${
-                apiKey ? "bg-emerald-500" : "bg-amber-500"
-              }`}
+              className={`size-1.5 rounded-full ${apiKey ? "bg-emerald-500" : "bg-amber-500"}`}
             />
           </button>
 
@@ -342,8 +402,8 @@ export function VantaPondApp() {
             aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
             className={`flex size-8 items-center justify-center rounded-full border backdrop-blur-md transition-colors cursor-pointer ${
               isDark
-                ? "border-white/15 bg-slate-900/70 text-slate-200 hover:bg-slate-800/80"
-                : "border-slate-900/10 bg-white/80 text-slate-700 hover:bg-white"
+                ? "border-white/15 bg-slate-900/75 text-slate-200 hover:bg-slate-800/85"
+                : "border-slate-900/10 bg-white/85 text-slate-700 hover:bg-white"
             }`}
           >
             {isDark ? <Sun className="size-4" /> : <Moon className="size-4" />}
@@ -351,20 +411,203 @@ export function VantaPondApp() {
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="relative z-10 mx-auto flex min-h-[calc(100vh-4rem)] w-full max-w-4xl flex-col items-center justify-center px-5 pb-16">
-        {/* 1. IDLE HERO — Serene Pond + Clean AI Input */}
-        {!loading && !report && (
-          <div className="w-full max-w-[660px] flex flex-col items-center">
-            <h1
-              className={`text-4xl sm:text-5xl md:text-[54px] font-medium tracking-[-0.03em] text-center mb-7 select-none ${
-                isDark ? "text-slate-50" : "text-slate-900"
+      {/* ================================================================ */}
+      {/* PANEL 1: ASCII / Pixelated Intro Hero (What Vanta Does + Links)  */}
+      {/* ================================================================ */}
+      {showIntroPanel && (
+        <section
+          aria-label="About Vanta Deep Research Agent"
+          className="relative z-10 mx-auto flex min-h-screen w-full max-w-4xl flex-col items-center justify-center px-5 pt-16 pb-10"
+          style={{
+            opacity: introOpacity,
+            transform: `translate3d(0, ${introTranslateY}px, 0)`,
+            willChange: "transform, opacity",
+          }}
+        >
+          <div
+            data-ui-surface="true"
+            className={`w-full max-w-[700px] rounded-2xl border p-6 sm:p-9 backdrop-blur-md ${
+              isDark
+                ? "border-white/12 bg-slate-950/76 shadow-[0_24px_65px_rgba(0,0,0,0.6)]"
+                : "border-slate-900/10 bg-white/84 shadow-[0_20px_55px_rgba(15,23,42,0.08)]"
+            }`}
+          >
+            {/* Pixelated Eyebrow */}
+            <div className="flex items-center justify-between gap-2 mb-5">
+              <span
+                className={`font-pixel text-[10px] tracking-[0.2em] uppercase ${
+                  isDark ? "text-orange-300" : "text-orange-700"
+                }`}
+              >
+                [ DEEP RESEARCH AGENT ]
+              </span>
+              <span
+                className={`font-mono text-[11px] ${
+                  isDark ? "text-slate-400" : "text-slate-500"
+                }`}
+              >
+                BYOK · MULTI-AGENT
+              </span>
+            </div>
+
+            {/* ASCII Block Wordmark */}
+            <pre
+              aria-label="VANTA"
+              className={`overflow-x-auto font-mono text-[10px] sm:text-xs leading-[1.15] tracking-tight select-none mb-5 ${
+                isDark ? "text-slate-100" : "text-slate-900"
               }`}
             >
-              Ask the pond.
+              {ASCII_LOGO}
+            </pre>
+
+            <p
+              className={`text-base sm:text-lg leading-relaxed ${
+                isDark ? "text-slate-200" : "text-slate-700"
+              }`}
+            >
+              An autonomous deep research agent that plans your investigation, spawns parallel
+              specialist sub-agents in isolated contexts, detects evidence gaps, and audits every
+              citation against verified sources.
+            </p>
+
+            {/* 3 Pixel-Grid Pillars */}
+            <div className="mt-6 grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {[
+                { num: "01", title: "PLAN", desc: "Decomposes into tracks & hypotheses" },
+                { num: "02", title: "FLEET", desc: "5 isolated specialist sub-agents" },
+                { num: "03", title: "AUDIT", desc: "SHA-256 hashed citations & brief" },
+              ].map((item) => (
+                <div
+                  key={item.num}
+                  className={`rounded-xl border p-3.5 ${
+                    isDark
+                      ? "border-white/10 bg-white/[0.03]"
+                      : "border-slate-900/10 bg-slate-50/75"
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[11px] text-orange-500">[{item.num}]</span>
+                    <span className="font-pixel text-xs">{item.title}</span>
+                  </div>
+                  <p
+                    className={`mt-1.5 text-xs leading-snug ${
+                      isDark ? "text-slate-400" : "text-slate-600"
+                    }`}
+                  >
+                    {item.desc}
+                  </p>
+                </div>
+              ))}
+            </div>
+
+            {/* Links Row: GitHub + Portfolio + Enter Chat */}
+            <div
+              className={`mt-6 flex flex-wrap items-center justify-between gap-3 border-t pt-5 ${
+                isDark ? "border-white/10" : "border-slate-900/10"
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-2.5">
+                <a
+                  href={GITHUB_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                    isDark
+                      ? "border-white/15 bg-white/[0.04] text-slate-200 hover:bg-white/10"
+                      : "border-slate-900/15 bg-white text-slate-800 hover:bg-slate-100"
+                  }`}
+                >
+                  <svg viewBox="0 0 24 24" className="size-3.5 fill-current" aria-hidden="true">
+                    <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
+                  </svg>
+                  <span>GitHub</span>
+                </a>
+                <a
+                  href={PORTFOLIO_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                    isDark
+                      ? "border-white/15 bg-white/[0.04] text-slate-200 hover:bg-white/10"
+                      : "border-slate-900/15 bg-white text-slate-800 hover:bg-slate-100"
+                  }`}
+                >
+                  <Globe className="size-3.5" />
+                  <span>Portfolio</span>
+                </a>
+              </div>
+
+              <button
+                type="button"
+                onClick={scrollToChat}
+                className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-medium transition-all cursor-pointer ${
+                  isDark
+                    ? "bg-white text-slate-950 hover:bg-slate-200"
+                    : "bg-slate-900 text-white hover:bg-slate-800"
+                }`}
+              >
+                <span>Enter the Pond</span>
+                <ArrowDown className="size-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {/* Subtle Scroll Indicator */}
+          <button
+            type="button"
+            onClick={scrollToChat}
+            data-ui-surface="true"
+            className={`mt-8 inline-flex items-center gap-2 font-mono text-xs cursor-pointer transition-opacity hover:opacity-100 ${
+              isDark ? "text-slate-400 opacity-80" : "text-slate-500 opacity-80"
+            }`}
+          >
+            <ArrowDown className="size-3.5 animate-gentle-bounce" />
+            <span>scroll to start researching</span>
+          </button>
+        </section>
+      )}
+
+      {/* ================================================================ */}
+      {/* PANEL 2: Chat / Deep Research Pond UI (Revealed on Scroll)       */}
+      {/* ================================================================ */}
+      <main
+        ref={chatSectionRef}
+        className="relative z-10 mx-auto flex min-h-screen w-full max-w-4xl flex-col items-center justify-center px-5 pt-20 pb-16"
+        style={{
+          opacity: chatOpacity,
+          transform: `translate3d(0, ${chatTranslateY}px, 0)`,
+          willChange: "transform, opacity",
+        }}
+      >
+        {/* IDLE CHAT UI — Time Greeting + Glowing Researcher + Clean Input */}
+        {!loading && !report && (
+          <div className="w-full max-w-[660px] flex flex-col items-center">
+            <h1 className="font-editorial text-5xl sm:text-6xl md:text-[64px] font-normal tracking-tight leading-[1.08] text-center select-none">
+              <span className={isDark ? "text-white" : "text-slate-900"}>
+                {greetingPrefix}{" "}
+              </span>
+              <span className={isDark ? "researcher-glow-dark" : "researcher-glow-light"}>
+                Researcher
+              </span>
             </h1>
 
-            {/* Clean Floating Input Box */}
+            <h2
+              className={`mt-2 text-lg sm:text-xl font-semibold tracking-tight text-center ${
+                isDark ? "text-slate-100" : "text-slate-800"
+              }`}
+            >
+              What would you like to know?
+            </h2>
+
+            <p
+              className={`mt-1 mb-7 text-xs sm:text-sm text-center ${
+                isDark ? "text-slate-400" : "text-slate-500"
+              }`}
+            >
+              Use one of the common prompts below or enter your own to begin
+            </p>
+
+            {/* Clean Frosted Input Box */}
             <div
               data-ui-surface="true"
               className={`w-full rounded-2xl border p-4 sm:p-5 backdrop-blur-md transition-all ${
@@ -380,7 +623,7 @@ export function VantaPondApp() {
                 onKeyDown={handleKeyDown}
                 rows={2}
                 maxLength={2000}
-                placeholder="What do you want to research deeply?"
+                placeholder="Ask whatever you want…"
                 aria-label="Research question"
                 className={`w-full resize-none bg-transparent text-base sm:text-[17px] leading-relaxed outline-none ${
                   isDark
@@ -453,7 +696,7 @@ export function VantaPondApp() {
           </div>
         )}
 
-        {/* 2. ACTIVE RESEARCH CARD — Calm & Focused */}
+        {/* ACTIVE RESEARCH PROGRESS CARD */}
         {loading && (
           <div
             data-ui-surface="true"
@@ -507,7 +750,7 @@ export function VantaPondApp() {
           </div>
         )}
 
-        {/* 3. FINAL REPORT DOSSIER — Clean Editorial Typography */}
+        {/* FINAL REPORT DOSSIER */}
         {report && (
           <article
             data-ui-surface="true"
@@ -545,7 +788,11 @@ export function VantaPondApp() {
                       : "border-slate-900/15 hover:bg-slate-100"
                   }`}
                 >
-                  {copied ? <Check className="size-3.5 text-emerald-500" /> : <Copy className="size-3.5" />}
+                  {copied ? (
+                    <Check className="size-3.5 text-emerald-500" />
+                  ) : (
+                    <Copy className="size-3.5" />
+                  )}
                   {copied ? "Copied" : "Copy"}
                 </button>
                 <button
@@ -589,7 +836,9 @@ export function VantaPondApp() {
 
             <div
               className={`mt-6 space-y-4 text-sm sm:text-[15px] leading-relaxed [&_h1]:text-xl [&_h1]:font-semibold [&_h2]:text-lg [&_h2]:font-semibold [&_h2]:mt-6 [&_h3]:font-semibold [&_h3]:mt-4 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_a]:underline ${
-                isDark ? "text-slate-200 [&_a]:text-orange-300" : "text-slate-800 [&_a]:text-orange-700"
+                isDark
+                  ? "text-slate-200 [&_a]:text-orange-300"
+                  : "text-slate-800 [&_a]:text-orange-700"
               }`}
               dangerouslySetInnerHTML={{
                 __html: (marked.parse(report.body_md || "") as string) || "",
