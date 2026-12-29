@@ -13,6 +13,7 @@ from typing import Optional
 
 from integrations.search.providers import (
     ArxivSearchProvider,
+    DuckDuckGoSearchProvider,
     ExaSearchProvider,
     SearchProvider,
     SearchQuotaError,
@@ -101,6 +102,7 @@ class SearchRouter:
         if searxng_url:
             providers.append(SearXNGSearchProvider(base_url=searxng_url))
         if include_public_fallback:
+            providers.append(DuckDuckGoSearchProvider())
             providers.append(WikipediaSearchProvider())
         if include_academic:
             providers.append(ArxivSearchProvider())

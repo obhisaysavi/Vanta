@@ -147,6 +147,9 @@ async def understand_question(question: str, llm: LLMClient) -> ResearchBrief:
             depth_requirement=parsed.get("depth_requirement", "deep"),
         )
     except Exception as exc:
+        from core.llm.errors import CircuitOpenError, PermanentLLMError, QuotaExhaustedError
+        if isinstance(exc, (PermanentLLMError, QuotaExhaustedError, CircuitOpenError)):
+            raise
         logger.warning(f"Question understanding failed: {exc}, using fallback brief")
         return ResearchBrief(
             original_question=question,

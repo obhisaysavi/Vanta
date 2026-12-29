@@ -161,13 +161,36 @@ async def run_research(
     # -----------------------------------------------------------------------
     # PLAN: analyze question, create structured ResearchBrief and ResearchPlan
     # -----------------------------------------------------------------------
+    from core.llm.errors import CircuitOpenError, PermanentLLMError
     from core.research.planning.brief import understand_question
     from core.research.planning.plan import create_research_plan
 
-    state.brief = await understand_question(question, llm)
-    if approved_sub_questions:
-        state.brief.sub_questions = list(approved_sub_questions)
-    state.plan = await create_research_plan(state.brief, llm)
+    try:
+        state.brief = await understand_question(question, llm)
+        if approved_sub_questions:
+            state.brief.sub_questions = list(approved_sub_questions)
+        state.plan = await create_research_plan(state.brief, llm)
+    except (PermanentLLMError, QuotaExhaustedError, CircuitOpenError) as exc:
+        err_msg = str(exc)
+        logger.error("Fatal LLM auth/quota error during planning — aborting immediately: %s", err_msg)
+        is_auth = isinstance(exc, PermanentLLMError) or any(k in err_msg.lower() for k in ("401", "403", "auth", "api key"))
+        title = "LLM Authentication / Key Error" if is_auth else "Provider Quota / Rate Limit Reached"
+        return ReportOutput(
+            query=question,
+            summary=f"{title}: {err_msg}",
+            body_md=(
+                f"### {title}\n\n"
+                f"Vanta could not reach your LLM provider:\n\n"
+                f"> `{err_msg}`\n\n"
+                "**How to fix:**\n"
+                "- Open **API Key** in the top bar and paste a valid key (Gemini, Groq, OpenAI, Anthropic, or OpenRouter)\n"
+                "- If using OpenRouter free tier (`:free`), note it caps at 50 requests/day across all free models\n"
+                "- Or switch to local **Ollama** (`http://localhost:11434/v1`) with zero quota limits"
+            ),
+            citations=[],
+            warnings=[err_msg],
+            status="failed",
+        )
     state.research_plan = state.plan.to_text_summary()
     logger.info(f"Structured Research Plan created with {len(state.plan.search_tracks)} tracks.")
 
@@ -695,7 +718,13 @@ def _fallback_report(question: str, findings: list) -> str:
         title = getattr(f, "title", "") or url
         summary = getattr(f, "summary", "") or ""
         evidence = getattr(f, "evidence", "") or ""
-        content = summary if summary else (evidence[:2000] if evidence else str(getattr(f, "facts", ""))[:2000])
+        facts = str(getattr(f, "facts", "") or "")
+        if summary and not summary.startswith("Gathered "):
+            content = summary
+        elif evidence:
+            content = evidence[:2000]
+        else:
+            content = facts[:2000] or summary
         parts.append(f"**{i}. [{title}]({url})**\n\n{content}")
     return "\n\n".join(parts)
 

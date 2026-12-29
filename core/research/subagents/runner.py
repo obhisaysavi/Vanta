@@ -166,6 +166,9 @@ async def run_specialist_subagent(
         except (BudgetExhaustedError, QuotaExhaustedError):
             raise
         except Exception as exc:
+            from core.llm.errors import CircuitOpenError, PermanentLLMError
+            if isinstance(exc, (PermanentLLMError, CircuitOpenError)):
+                raise
             logger.warning("SubAgent %s query gen failed: %s", assignment.agent_id, exc)
             candidate_queries = [assignment.objective[:120]]
 

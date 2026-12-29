@@ -159,6 +159,79 @@ class ArxivSearchProvider(SearchProvider):
         return _parse_arxiv_atom(resp.text, num_results)
 
 
+class DuckDuckGoSearchProvider(SearchProvider):
+    """Zero-key open-web search via DuckDuckGo HTML endpoint (no API key required)."""
+
+    name = "duckduckgo"
+    default_rpm = 20
+    default_concurrency = 2
+
+    def __init__(self, timeout: float = 15.0):
+        self.timeout = timeout
+
+    async def search(self, query: str, num_results: int = 5) -> list[SearchResult]:
+        import re
+        from urllib.parse import parse_qs, unquote, urlparse
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        clean_q = re.sub(r"\s+", " ", (query or "").strip())[:180]
+        if not clean_q:
+            return []
+
+        async with httpx.AsyncClient(timeout=self.timeout, headers=headers, follow_redirects=True) as client:
+            resp = await client.post("https://html.duckduckgo.com/html/", data={"q": clean_q})
+
+        if resp.status_code in (202, 429):
+            raise SearchQuotaError(self.name, f"DuckDuckGo HTTP {resp.status_code}", retry_after=30.0)
+        resp.raise_for_status()
+        html = resp.text
+
+        results: list[SearchResult] = []
+        try:
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(html, "html.parser")
+            for block in soup.select(".result"):
+                a = block.select_one("a.result__a")
+                if not a:
+                    continue
+                raw_href = a.get("href") or ""
+                url = raw_href
+                if "uddg=" in raw_href:
+                    qs = parse_qs(urlparse(raw_href).query)
+                    if qs.get("uddg"):
+                        url = unquote(qs["uddg"][0])
+                if not url.startswith(("http://", "https://")):
+                    continue
+                title = a.get_text(" ", strip=True)
+                snip_el = block.select_one(".result__snippet")
+                snippet = snip_el.get_text(" ", strip=True) if snip_el else ""
+                results.append(SearchResult(url=url, title=title, snippet=snippet[:600]))
+                if len(results) >= num_results:
+                    break
+        except Exception:
+            for match in re.finditer(r'class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', html, re.S):
+                raw_href, raw_title = match.group(1), match.group(2)
+                url = raw_href
+                if "uddg=" in raw_href:
+                    qs = parse_qs(urlparse(raw_href).query)
+                    if qs.get("uddg"):
+                        url = unquote(qs["uddg"][0])
+                if not url.startswith(("http://", "https://")):
+                    continue
+                title = re.sub(r"<[^>]+>", "", raw_title).strip()
+                results.append(SearchResult(url=url, title=title, snippet=""))
+                if len(results) >= num_results:
+                    break
+
+        return results
+
+
 class WikipediaSearchProvider(SearchProvider):
     """Official MediaWiki API fallback when SearXNG/Tavily/Exa are unavailable."""
     name = "wikipedia"

@@ -190,6 +190,9 @@ async def create_research_plan(brief: ResearchBrief, llm: LLMClient) -> Research
         )
 
     except Exception as exc:
+        from core.llm.errors import CircuitOpenError, PermanentLLMError, QuotaExhaustedError
+        if isinstance(exc, (PermanentLLMError, QuotaExhaustedError, CircuitOpenError)):
+            raise
         logger.warning(f"Research planning generation failed: {exc}, using fallback plan")
         tracks = [
             SearchTrack(track_id=f"T{i+1}", sub_question=sq, is_critical=True)
