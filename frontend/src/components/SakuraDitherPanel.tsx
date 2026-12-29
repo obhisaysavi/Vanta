@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowDown, ArrowUpRight } from "lucide-react";
 import type { PondTheme } from "./KoiPondCanvas";
 
@@ -10,7 +10,6 @@ interface SakuraDitherPanelProps {
   onLaunchConsole: () => void;
 }
 
-// 4x4 Ordered Bayer dithering threshold matrix (0..15 normalized to 0..1)
 const BAYER_4X4 = [
   [0 / 16, 8 / 16, 2 / 16, 10 / 16],
   [12 / 16, 4 / 16, 14 / 16, 6 / 16],
@@ -19,22 +18,32 @@ const BAYER_4X4 = [
 ];
 
 interface Blossom {
-  rx: number; // relative x (0..1)
-  ry: number; // relative y (0..1)
-  radius: number; // relative to min(w,h)
+  rx: number;
+  ry: number;
+  radius: number;
   rot: number;
   phase: number;
 }
 
+interface LoosePetal {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  rot: number;
+  life: number;
+}
+
+// Balanced centered sakura cluster inside the ASCII editorial card
 const BLOSSOMS: Blossom[] = [
-  { rx: 0.80, ry: 0.24, radius: 0.105, rot: 0.3, phase: 0.0 },
-  { rx: 0.93, ry: 0.32, radius: 0.115, rot: 1.1, phase: 1.1 },
-  { rx: 0.83, ry: 0.42, radius: 0.125, rot: -0.4, phase: 2.0 },
-  { rx: 0.96, ry: 0.49, radius: 0.11, rot: 0.8, phase: 2.8 },
-  { rx: 0.78, ry: 0.56, radius: 0.12, rot: -0.9, phase: 3.5 },
-  { rx: 0.63, ry: 0.61, radius: 0.095, rot: 0.5, phase: 4.2 },
-  { rx: 0.89, ry: 0.69, radius: 0.125, rot: 0.15, phase: 5.0 },
-  { rx: 0.79, ry: 0.75, radius: 0.10, rot: 1.4, phase: 5.7 },
+  { rx: 0.56, ry: 0.25, radius: 0.115, rot: 0.25, phase: 0.0 },
+  { rx: 0.72, ry: 0.30, radius: 0.125, rot: 1.05, phase: 1.1 },
+  { rx: 0.58, ry: 0.44, radius: 0.135, rot: -0.35, phase: 2.0 },
+  { rx: 0.76, ry: 0.49, radius: 0.12, rot: 0.75, phase: 2.8 },
+  { rx: 0.47, ry: 0.57, radius: 0.125, rot: -0.85, phase: 3.5 },
+  { rx: 0.35, ry: 0.62, radius: 0.10, rot: 0.45, phase: 4.2 },
+  { rx: 0.65, ry: 0.69, radius: 0.13, rot: 0.15, phase: 5.0 },
+  { rx: 0.52, ry: 0.76, radius: 0.105, rot: 1.35, phase: 5.7 },
 ];
 
 export function SakuraDitherPanel({
@@ -44,29 +53,33 @@ export function SakuraDitherPanel({
   scrollProgress,
   onLaunchConsole,
 }: SakuraDitherPanelProps) {
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pointerRef = useRef({ x: -999, y: -999, normX: 0, normY: 0, active: false });
+  const petalsRef = useRef<LoosePetal[]>([]);
+  const [tilt, setTilt] = useState({ rx: 0, ry: 0 });
   const isDark = theme === "dark";
 
   useEffect(() => {
+    const card = cardRef.current;
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!card || !canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    // Offscreen low-res buffer for smooth shading before 4x4 Bayer dithering
     const offscreen = document.createElement("canvas");
     const octx = offscreen.getContext("2d", { willReadFrequently: true });
     if (!octx) return;
 
-    const pixelSize = 4; // Crisp 4px halftone squares matching the reference
-    let width = window.innerWidth;
-    let height = window.innerHeight;
-    let cols = 0;
-    let rows = 0;
+    const pixelSize = 4;
+    let width = card.clientWidth;
+    let height = card.clientHeight;
+    let cols = 1;
+    let rows = 1;
 
     const resize = () => {
-      width = window.innerWidth;
-      height = window.innerHeight;
+      width = Math.max(200, card.clientWidth);
+      height = Math.max(200, card.clientHeight);
       canvas.width = width;
       canvas.height = height;
       cols = Math.ceil(width / pixelSize);
@@ -76,7 +89,8 @@ export function SakuraDitherPanel({
     };
 
     resize();
-    window.addEventListener("resize", resize);
+    const ro = new ResizeObserver(resize);
+    ro.observe(card);
 
     let rafId = 0;
     const startTime = performance.now();
@@ -92,7 +106,6 @@ export function SakuraDitherPanel({
       c.translate(cx, cy);
       c.rotate(rot);
 
-      // 5 soft sakura petals with gentle notch & radial ink gradient
       for (let i = 0; i < 5; i++) {
         c.save();
         c.rotate((i * Math.PI * 2) / 5);
@@ -112,7 +125,6 @@ export function SakuraDitherPanel({
         c.restore();
       }
 
-      // Dark stamen center
       const centerGrad = c.createRadialGradient(0, 0, 0, 0, 0, r * 0.26);
       centerGrad.addColorStop(0, "rgba(0,0,0,0.96)");
       centerGrad.addColorStop(1, "rgba(0,0,0,0)");
@@ -127,53 +139,96 @@ export function SakuraDitherPanel({
     const render = (now: number) => {
       const t = (now - startTime) * 0.001;
       const minDim = Math.min(cols, rows);
+      const ptr = pointerRef.current;
+      const pxCol = ptr.x / pixelSize;
+      const pyRow = ptr.y / pixelSize;
 
-      // 1. Paint smooth grayscale sakura branch & blooms onto low-res offscreen buffer
       octx.clearRect(0, 0, cols, rows);
 
-      // Organic sweeping branch from right edge
+      // Gentle cursor-reactive branch bend
+      const bendX = ptr.active ? ptr.normX * 4.0 : 0;
+      const bendY = ptr.active ? ptr.normY * 3.0 : 0;
+
+      // Centered sweeping sakura branch entering from upper-right of the card
       octx.strokeStyle = "rgba(0,0,0,0.92)";
       octx.lineCap = "round";
-      octx.lineWidth = Math.max(2.2, minDim * 0.022);
+      octx.lineWidth = Math.max(2.0, minDim * 0.022);
       octx.beginPath();
-      octx.moveTo(cols * 1.02, rows * 0.18);
-      octx.bezierCurveTo(cols * 0.90, rows * 0.30, cols * 0.86, rows * 0.48, cols * 0.64, rows * 0.61);
+      octx.moveTo(cols * 0.92, rows * 0.16);
+      octx.bezierCurveTo(
+        cols * 0.72 + bendX * 0.5,
+        rows * 0.30 + bendY * 0.5,
+        cols * 0.58 + bendX,
+        rows * 0.48 + bendY,
+        cols * 0.34 + bendX * 1.2,
+        rows * 0.62 + bendY
+      );
       octx.stroke();
 
-      octx.lineWidth = Math.max(1.6, minDim * 0.015);
+      octx.lineWidth = Math.max(1.5, minDim * 0.015);
       octx.beginPath();
-      octx.moveTo(cols * 0.88, rows * 0.44);
-      octx.bezierCurveTo(cols * 0.89, rows * 0.58, cols * 0.86, rows * 0.68, cols * 0.78, rows * 0.77);
+      octx.moveTo(cols * 0.64 + bendX * 0.6, rows * 0.44 + bendY * 0.6);
+      octx.bezierCurveTo(
+        cols * 0.66 + bendX,
+        rows * 0.58 + bendY,
+        cols * 0.61 + bendX,
+        rows * 0.68 + bendY,
+        cols * 0.52 + bendX * 1.1,
+        rows * 0.77 + bendY
+      );
       octx.stroke();
 
-      // Draw breathing sakura blossoms
+      // Mouse-reactive breathing sakura blossoms
       for (const b of BLOSSOMS) {
-        const swayX = Math.sin(t * 0.65 + b.phase) * 1.2;
-        const swayY = Math.cos(t * 0.55 + b.phase) * 0.9;
+        let bx = cols * b.rx + Math.sin(t * 0.7 + b.phase) * 1.2 + bendX * 0.7;
+        let by = rows * b.ry + Math.cos(t * 0.6 + b.phase) * 0.9 + bendY * 0.7;
+        let extraRot = 0;
+
+        if (ptr.active) {
+          const dx = bx - pxCol;
+          const dy = by - pyRow;
+          const dist = Math.hypot(dx, dy);
+          if (dist < 42 && dist > 0.5) {
+            const push = (1 - dist / 42) * 7.5;
+            bx += (dx / dist) * push;
+            by += (dy / dist) * push;
+            extraRot = ((dx / dist) * 0.25) * (1 - dist / 42);
+          }
+        }
+
         drawFlower(
           octx,
-          cols * b.rx + swayX,
-          rows * b.ry + swayY,
+          bx,
+          by,
           minDim * b.radius,
-          b.rot + Math.sin(t * 0.4 + b.phase) * 0.04
+          b.rot + Math.sin(t * 0.45 + b.phase) * 0.04 + extraRot
         );
       }
 
-      // 3 subtle drifting loose petals
-      for (let p = 0; p < 3; p++) {
-        const cycle = (t * 0.045 + p * 0.33) % 1;
-        const px = cols * (0.78 - cycle * 0.32) + Math.sin(t * 1.1 + p * 2.1) * 5;
-        const py = rows * (0.25 + cycle * 0.55);
-        octx.fillStyle = "rgba(0,0,0,0.42)";
+      // Interactive cursor-spawned + ambient drifting dithered petals
+      const petals = petalsRef.current;
+      for (let i = petals.length - 1; i >= 0; i--) {
+        const p = petals[i];
+        p.x += p.vx;
+        p.y += p.vy;
+        p.vx *= 0.985;
+        p.vy += 0.015;
+        p.rot += 0.06;
+        p.life -= 0.014;
+        if (p.life <= 0) {
+          petals.splice(i, 1);
+          continue;
+        }
+        octx.fillStyle = `rgba(0,0,0,${Math.min(0.85, p.life)})`;
         octx.beginPath();
-        octx.ellipse(px, py, 2.2, 1.2, t + p, 0, Math.PI * 2);
+        octx.ellipse(p.x, p.y, 2.3, 1.2, p.rot, 0, Math.PI * 2);
         octx.fill();
       }
 
-      // 2. Ordered 4x4 Bayer dithering -> crisp 1-bit pixel squares on main canvas
+      // Ordered 4x4 Bayer dithering -> crisp 1-bit pixel squares
       const imgData = octx.getImageData(0, 0, cols, rows).data;
 
-      ctx.fillStyle = isDark ? "#0a0d12" : "#ffffff";
+      ctx.fillStyle = isDark ? "#0d1117" : "#ffffff";
       ctx.fillRect(0, 0, width, height);
       ctx.fillStyle = isDark ? "#e2e8f0" : "#0b0f17";
 
@@ -194,148 +249,256 @@ export function SakuraDitherPanel({
     rafId = requestAnimationFrame(render);
     return () => {
       cancelAnimationFrame(rafId);
-      window.removeEventListener("resize", resize);
+      ro.disconnect();
     };
   }, [isDark]);
 
-  // Smooth curtain-lift & dissolve scroll transition
+  const handleCardMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const normX = (x / rect.width - 0.5) * 2;
+    const normY = (y / rect.height - 0.5) * 2;
+
+    pointerRef.current = { x, y, normX, normY, active: true };
+    setTilt({ rx: -normY * 3.2, ry: normX * 3.8 });
+
+    // Gently shed a dithered petal on movement
+    if (Math.random() < 0.18 && petalsRef.current.length < 36) {
+      petalsRef.current.push({
+        x: x / 4,
+        y: y / 4,
+        vx: (Math.random() - 0.5) * 0.9,
+        vy: 0.25 + Math.random() * 0.45,
+        rot: Math.random() * Math.PI,
+        life: 0.95,
+      });
+    }
+  };
+
+  const handleCardLeave = () => {
+    pointerRef.current.active = false;
+    setTilt({ rx: 0, ry: 0 });
+  };
+
+  const handleCardClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target && target.closest("a, button")) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const cx = (e.clientX - rect.left) / 4;
+    const cy = (e.clientY - rect.top) / 4;
+    for (let i = 0; i < 10; i++) {
+      const ang = (i / 10) * Math.PI * 2 + Math.random() * 0.3;
+      const spd = 0.6 + Math.random() * 1.1;
+      petalsRef.current.push({
+        x: cx,
+        y: cy,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        rot: Math.random() * Math.PI,
+        life: 1.0,
+      });
+    }
+  };
+
   const panelOpacity = Math.max(0, 1 - scrollProgress * 1.25);
-  const panelTranslateY = -scrollProgress * 64;
-  const panelScale = 1 - scrollProgress * 0.03;
+  const panelTranslateY = -scrollProgress * 56;
 
   return (
     <section
       aria-label="Vanta Deep Research Agent Overview"
-      className="relative z-20 h-screen w-full overflow-hidden select-none"
+      className={`relative z-20 flex h-screen w-full flex-col items-center justify-center px-4 sm:px-8 pt-16 pb-8 select-none transition-colors duration-300 ${
+        isDark ? "bg-[#0a0d12]" : "bg-[#f8f9fa]"
+      }`}
       style={{
         opacity: panelOpacity,
-        transform: `translate3d(0, ${panelTranslateY}px, 0) scale(${panelScale})`,
+        transform: `translate3d(0, ${panelTranslateY}px, 0)`,
         willChange: "transform, opacity",
         pointerEvents: scrollProgress > 0.85 ? "none" : "auto",
       }}
     >
-      {/* Full-viewport Bayer-dithered Sakura Canvas */}
-      <canvas
-        ref={canvasRef}
-        aria-hidden="true"
-        className="absolute inset-0 h-full w-full pointer-events-none"
-      />
-
-      {/* Asymmetric Editorial Typography (Exact Swiss Minimalist Composition) */}
-      <div className="relative z-10 h-full w-full">
-        {/* Upper-left anchor — tucked close to the upper sakura cluster */}
-        <div
-          data-ui-surface="true"
-          className="absolute left-[10%] sm:left-[43%] top-[20%] max-w-[230px]"
-        >
-          <p
-            className={`text-sm sm:text-[15px] font-medium tracking-[-0.01em] ${
-              isDark ? "text-slate-100" : "text-slate-900"
-            }`}
-          >
-            vanta · deep research
-          </p>
-          <div
-            className={`mt-3 flex items-center gap-4 text-xs ${
-              isDark ? "text-slate-400" : "text-slate-600"
-            }`}
-          >
-            <a
-              href={githubUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={`inline-flex items-center gap-0.5 underline underline-offset-4 transition-colors ${
-                isDark
-                  ? "decoration-white/25 hover:text-white"
-                  : "decoration-slate-900/25 hover:text-slate-950"
-              }`}
-            >
-              <span>github</span>
-              <ArrowUpRight className="size-3" />
-            </a>
-            <a
-              href={portfolioUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={`inline-flex items-center gap-0.5 underline underline-offset-4 transition-colors ${
-                isDark
-                  ? "decoration-white/25 hover:text-white"
-                  : "decoration-slate-900/25 hover:text-slate-950"
-              }`}
-            >
-              <span>portfolio</span>
-              <ArrowUpRight className="size-3" />
-            </a>
-          </div>
-        </div>
-
-        {/* Upper-right caption — right above the top blossom */}
-        <div className="absolute right-[8%] sm:right-[17%] top-[9%] max-w-[220px] text-left">
-          <p
-            className={`text-xs sm:text-[13.5px] leading-[1.45] ${
-              isDark ? "text-slate-200" : "text-slate-800"
-            }`}
-          >
-            decomposes complex questions
-            <br />
-            into structured tracks and
-            <br />
-            competing hypotheses
-          </p>
-        </div>
-
-        {/* Mid-center-left caption — nestled right beside the branch */}
-        <div className="absolute left-[10%] sm:left-[50%] top-[43%] max-w-[230px]">
-          <p
-            className={`text-xs sm:text-[13.5px] leading-[1.45] ${
-              isDark ? "text-slate-200" : "text-slate-800"
-            }`}
-          >
-            five isolated specialist agents
-            <br />
-            search, verify, and challenge
-            <br />
-            evidence in parallel
-          </p>
-        </div>
-
-        {/* Bottom-right caption — right beneath the lower blossoms */}
-        <div className="absolute right-[8%] sm:right-[16%] bottom-[8%] max-w-[225px]">
-          <p
-            className={`text-xs sm:text-[13.5px] leading-[1.45] ${
-              isDark ? "text-slate-200" : "text-slate-800"
-            }`}
-          >
-            every claim is audited against
-            <br />
-            sha-256 hashed source excerpts
-            <br />
-            before final synthesis
-          </p>
-        </div>
-
-        {/* Launch arrow — aligned with upper anchor, close to lower branch */}
-        <button
-          type="button"
-          onClick={onLaunchConsole}
-          data-ui-surface="true"
-          aria-label="Launch research console"
-          className={`group absolute left-[10%] sm:left-[43%] bottom-[10%] inline-flex items-center gap-3 text-xs font-mono tracking-wide cursor-pointer transition-opacity hover:opacity-100 ${
-            isDark ? "text-slate-300 opacity-85" : "text-slate-700 opacity-85"
+      {/* Centered ASCII-Framed Mouse-Reactive Sakura Card */}
+      <div
+        ref={cardRef}
+        data-ui-surface="true"
+        onPointerMove={handleCardMove}
+        onPointerLeave={handleCardLeave}
+        onClick={handleCardClick}
+        className={`relative w-full max-w-[920px] h-[min(74vh,620px)] overflow-hidden border font-mono transition-transform duration-200 ease-out ${
+          isDark
+            ? "border-white/20 bg-[#0d1117] shadow-[0_30px_80px_rgba(0,0,0,0.65)]"
+            : "border-slate-900/20 bg-white shadow-[0_24px_70px_rgba(15,23,42,0.09)]"
+        }`}
+        style={{
+          transform: `perspective(1100px) rotateX(${tilt.rx}deg) rotateY(${tilt.ry}deg)`,
+          willChange: "transform",
+        }}
+      >
+        {/* ASCII Corner Brackets */}
+        <span
+          aria-hidden="true"
+          className={`pointer-events-none absolute top-1.5 left-2 z-20 text-xs leading-none ${
+            isDark ? "text-slate-500" : "text-slate-400"
           }`}
         >
-          <span
-            className={`flex size-10 items-center justify-center rounded-full border transition-all duration-200 group-hover:translate-y-1 ${
-              isDark
-                ? "border-white/25 bg-white/[0.04] text-white group-hover:border-white/60"
-                : "border-slate-900/20 bg-slate-900/[0.03] text-slate-900 group-hover:border-slate-900/50"
-            }`}
-          >
-            <ArrowDown className="size-4 animate-gentle-bounce" />
-          </span>
-          <span>scroll or launch console</span>
-        </button>
+          ┌──
+        </span>
+        <span
+          aria-hidden="true"
+          className={`pointer-events-none absolute top-1.5 right-2 z-20 text-xs leading-none ${
+            isDark ? "text-slate-500" : "text-slate-400"
+          }`}
+        >
+          ──┐
+        </span>
+        <span
+          aria-hidden="true"
+          className={`pointer-events-none absolute bottom-1.5 left-2 z-20 text-xs leading-none ${
+            isDark ? "text-slate-500" : "text-slate-400"
+          }`}
+        >
+          └──
+        </span>
+        <span
+          aria-hidden="true"
+          className={`pointer-events-none absolute bottom-1.5 right-2 z-20 text-xs leading-none ${
+            isDark ? "text-slate-500" : "text-slate-400"
+          }`}
+        >
+          ──┘
+        </span>
+
+        {/* Mouse-Reactive Bayer-Dithered Sakura Canvas inside the Card */}
+        <canvas
+          ref={canvasRef}
+          aria-hidden="true"
+          className="absolute inset-0 h-full w-full pointer-events-none"
+        />
+
+        {/* Editorial Sentences Balanced Around the Centered Sakura */}
+        <div className="relative z-10 h-full w-full font-sans">
+          {/* Upper-left anchor */}
+          <div className="absolute left-[7%] top-[14%] max-w-[220px]">
+            <p
+              className={`text-sm sm:text-[15px] font-medium tracking-[-0.01em] ${
+                isDark ? "text-slate-100" : "text-slate-900"
+              }`}
+            >
+              vanta · deep research
+            </p>
+            <div
+              className={`mt-2.5 flex items-center gap-4 text-xs ${
+                isDark ? "text-slate-400" : "text-slate-600"
+              }`}
+            >
+              <a
+                href={githubUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={`inline-flex items-center gap-0.5 underline underline-offset-4 transition-colors ${
+                  isDark
+                    ? "decoration-white/25 hover:text-white"
+                    : "decoration-slate-900/25 hover:text-slate-950"
+                }`}
+              >
+                <span>github</span>
+                <ArrowUpRight className="size-3" />
+              </a>
+              <a
+                href={portfolioUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={`inline-flex items-center gap-0.5 underline underline-offset-4 transition-colors ${
+                  isDark
+                    ? "decoration-white/25 hover:text-white"
+                    : "decoration-slate-900/25 hover:text-slate-950"
+                }`}
+              >
+                <span>portfolio</span>
+                <ArrowUpRight className="size-3" />
+              </a>
+            </div>
+          </div>
+
+          {/* Upper-right caption */}
+          <div className="absolute right-[7%] top-[10%] max-w-[215px]">
+            <p
+              className={`text-xs sm:text-[13px] leading-[1.45] ${
+                isDark ? "text-slate-200" : "text-slate-800"
+              }`}
+            >
+              decomposes complex questions
+              <br />
+              into structured tracks and
+              <br />
+              competing hypotheses
+            </p>
+          </div>
+
+          {/* Mid-left caption beside blossom cluster */}
+          <div className="absolute left-[7%] top-[44%] max-w-[215px]">
+            <p
+              className={`text-xs sm:text-[13px] leading-[1.45] ${
+                isDark ? "text-slate-200" : "text-slate-800"
+              }`}
+            >
+              five isolated specialist agents
+              <br />
+              search, verify, and challenge
+              <br />
+              evidence in parallel
+            </p>
+          </div>
+
+          {/* Bottom-right caption */}
+          <div className="absolute right-[7%] bottom-[9%] max-w-[215px]">
+            <p
+              className={`text-xs sm:text-[13px] leading-[1.45] ${
+                isDark ? "text-slate-200" : "text-slate-800"
+              }`}
+            >
+              every claim is audited against
+              <br />
+              sha-256 hashed source excerpts
+              <br />
+              before final synthesis
+            </p>
+          </div>
+
+          {/* Bottom-left subtle interaction hint */}
+          <div className="absolute left-[7%] bottom-[9%]">
+            <span
+              className={`font-mono text-[11px] ${
+                isDark ? "text-slate-500" : "text-slate-400"
+              }`}
+            >
+              [ move cursor · click petals ]
+            </span>
+          </div>
+        </div>
       </div>
+
+      {/* Clean Launch Arrow Below the ASCII Card */}
+      <button
+        type="button"
+        onClick={onLaunchConsole}
+        data-ui-surface="true"
+        aria-label="Launch research console"
+        className={`group mt-6 inline-flex items-center gap-2.5 text-xs font-mono tracking-wide cursor-pointer transition-opacity hover:opacity-100 ${
+          isDark ? "text-slate-300 opacity-85" : "text-slate-700 opacity-85"
+        }`}
+      >
+        <span
+          className={`flex size-9 items-center justify-center rounded-full border transition-all duration-200 group-hover:translate-y-1 ${
+            isDark
+              ? "border-white/25 bg-white/[0.04] text-white group-hover:border-white/60"
+              : "border-slate-900/20 bg-white text-slate-900 group-hover:border-slate-900/50"
+          }`}
+        >
+          <ArrowDown className="size-4 animate-gentle-bounce" />
+        </span>
+        <span>scroll or launch console</span>
+      </button>
     </section>
   );
 }

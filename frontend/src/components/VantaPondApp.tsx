@@ -22,7 +22,7 @@ import { SakuraDitherPanel } from "./SakuraDitherPanel";
 const GITHUB_URL = "https://github.com/obhisaysavi/Vanta";
 const PORTFOLIO_URL =
   (typeof import.meta !== "undefined" && import.meta.env?.VITE_PORTFOLIO_URL) ||
-  "https://obhisaysavi.vercel.app";
+  "https://obhisaysavi.github.io/";
 
 const isBrowserLocal =
   typeof window !== "undefined" &&
@@ -352,10 +352,16 @@ export function VantaPondApp() {
       {/* Persistent Canvas 2D ASCII Koi Pond */}
       <KoiPondCanvas theme={theme} isTyping={isTyping} clearCenter={loading || Boolean(report)} />
 
-      {/* Fixed Minimal Top Bar */}
+      {/* Fixed Full-Width Top Bar */}
       <header
         data-ui-surface="true"
-        className="fixed top-0 left-0 right-0 z-30 mx-auto flex h-16 max-w-5xl items-center justify-between px-6"
+        className={`fixed top-0 left-0 right-0 z-30 flex h-16 w-full items-center justify-between px-6 sm:px-10 transition-colors duration-200 ${
+          scrollProgress > 0.08
+            ? isDark
+              ? "bg-[#0a0d12]/70 backdrop-blur-md border-b border-white/[0.06]"
+              : "bg-white/70 backdrop-blur-md border-b border-slate-900/[0.06]"
+            : ""
+        }`}
       >
         <button
           type="button"
