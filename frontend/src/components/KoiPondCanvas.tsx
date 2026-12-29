@@ -120,7 +120,7 @@ export function KoiPondCanvas({ theme, isTyping, clearCenter = false }: KoiPondC
     isTyping,
     clearCenter,
     theme,
-    pointer: { x: -9999, y: -9999, active: false },
+    pointer: { x: -9999, y: -9999, prevX: -9999, prevY: -9999, speed: 0, active: false },
     ripples: [] as WaterRipple[],
     fishes: [] as KoiFish[],
   });
@@ -198,10 +198,20 @@ export function KoiPondCanvas({ theme, isTyping, clearCenter = false }: KoiPondC
     }
 
     const onPointerMove = (e: PointerEvent) => {
-      stateRef.current.pointer = { x: e.clientX, y: e.clientY, active: true };
+      const p = stateRef.current.pointer;
+      const dx = p.active ? e.clientX - p.x : 0;
+      const dy = p.active ? e.clientY - p.y : 0;
+      const instSpeed = Math.hypot(dx, dy);
+      p.prevX = p.x;
+      p.prevY = p.y;
+      p.x = e.clientX;
+      p.y = e.clientY;
+      p.speed = p.speed * 0.65 + instSpeed * 0.35;
+      p.active = true;
     };
     const onPointerLeave = () => {
       stateRef.current.pointer.active = false;
+      stateRef.current.pointer.speed = 0;
     };
     const onPointerDown = (e: PointerEvent) => {
       // Ignore clicks inside interactive UI controls
@@ -297,6 +307,9 @@ export function KoiPondCanvas({ theme, isTyping, clearCenter = false }: KoiPondC
       const centerX = width * 0.5;
       const centerY = height * 0.48;
       const repelCenter = typing || calmCenter;
+      // Smoothly decay pointer speed when cursor holds still
+      pointer.speed *= Math.pow(0.88, dtScale);
+      const pointerFast = pointer.speed > 7.5;
 
       for (const fish of fishes) {
         fish.phase += (0.085 + fish.boost * 0.09) * dtScale;
@@ -340,16 +353,41 @@ export function KoiPondCanvas({ theme, isTyping, clearCenter = false }: KoiPondC
           }
         }
 
-        // Pointer shy-away
+        // Velocity-aware cursor reaction:
+        // - Fast cursor flick -> ALL nearby koi startle & dart away
+        // - Slow / still cursor -> curious koi (kohaku, ogon, tancho) glide toward & gently orbit cursor;
+        //   shyer koi (showa, sanke) softly steer away when close
         if (pointer.active) {
           const dx = fish.x - pointer.x;
           const dy = fish.y - pointer.y;
           const dist = Math.hypot(dx, dy);
-          if (dist < 165 && dist > 1) {
-            const shy = (1 - dist / 165) * 0.28;
+          const isCurious =
+            fish.variety === "kohaku" || fish.variety === "ogon" || fish.variety === "tancho";
+
+          if (pointerFast && dist < 260 && dist > 1) {
+            const flee = (1 - dist / 260) * 0.62;
+            ax += (dx / dist) * flee;
+            ay += (dy / dist) * flee;
+            fish.boost = Math.max(fish.boost, (1 - dist / 260) * 2.2);
+          } else if (isCurious && !repelCenter && dist < 340 && dist > 1) {
+            if (dist > 68) {
+              // Swim gently toward cursor + slight tangential swirl so they orbit gracefully
+              const pull = 0.16 * (1 - dist / 380);
+              ax += (-dx / dist) * pull + (-dy / dist) * 0.04;
+              ay += (-dy / dist) * pull + (dx / dist) * 0.04;
+              fish.boost = Math.max(fish.boost, 0.35);
+            } else {
+              // Polite personal-space ring: gently circle around pointer
+              const push = (1 - dist / 68) * 0.22;
+              ax += (dx / dist) * push + (-dy / dist) * 0.09;
+              ay += (dy / dist) * push + (dx / dist) * 0.09;
+            }
+          } else if (dist < 200 && dist > 1) {
+            // Shy koi softly swim away from pointer
+            const shy = (1 - dist / 200) * 0.42;
             ax += (dx / dist) * shy;
             ay += (dy / dist) * shy;
-            fish.boost = Math.max(fish.boost, (1 - dist / 165) * 0.85);
+            fish.boost = Math.max(fish.boost, (1 - dist / 200) * 1.15);
           }
         }
 
