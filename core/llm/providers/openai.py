@@ -93,8 +93,8 @@ async def call_openai(messages: list[Message], config: LLMConfig, timeout: int |
         tok_key = "max_completion_tokens" if _uses_max_completion_tokens(config.model) else "max_tokens"
         payload[tok_key] = config.max_tokens
 
-    max_retries = 5
-    base_delay = 2.0
+    max_retries = 1
+    base_delay = 1.5
     http_timeout = float(timeout) if timeout else 120.0
     client = get_http_client()
     base = (config.base_url or "").rstrip("/")
@@ -120,6 +120,7 @@ async def call_openai(messages: list[Message], config: LLMConfig, timeout: int |
 
         # Check for 429 or symbolic rate limit in 200/400 payloads
         is_rate_limited = response.status_code == 429
+        is_hard_quota = False
         err_detail = None
         data = None
 
@@ -132,8 +133,24 @@ async def call_openai(messages: list[Message], config: LLMConfig, timeout: int |
         except Exception:
             pass
 
-        # Handle transient rate-limit / server errors
-        if (is_rate_limited or response.status_code in (502, 503, 504)) and attempt < max_retries:
+        raw_err_lower = (json.dumps(data) if data else response.text or "").lower()
+        if any(
+            k in raw_err_lower
+            for k in (
+                "free-models-per-day",
+                "daily_limit",
+                "daily limit",
+                "per-day",
+                "insufficient_quota",
+                "exceeded your current quota",
+                "credit balance is too low",
+                "add 10 credits",
+            )
+        ):
+            is_hard_quota = True
+
+        # Never retry hard daily/billing quota exhaustion — fail fast so gateway opens circuit
+        if not is_hard_quota and (is_rate_limited or response.status_code in (502, 503, 504)) and attempt < max_retries:
             retry_after = response.headers.get("retry-after")
             if retry_after:
                 try:

@@ -157,3 +157,116 @@ def test_evidence_snippet_deterministic_hash():
     s2 = EvidenceSnippet.from_excerpt("https://example.com", "Hello world", title="T")
     assert s1.content_hash == s2.content_hash
     assert len(s1.content_hash) == 16
+
+
+@pytest.mark.asyncio
+async def test_openrouter_daily_free_limit_fails_fast_without_retries():
+    gw = LLMGateway(redis_client=None, config=GatewayConfig(max_retries=4))
+    cfg = LLMConfig(
+        provider="openrouter",
+        api_key="sk-or-test",
+        model="google/gemma-3-27b-it:free",
+        base_url="https://openrouter.ai/api/v1",
+    )
+    client = LLMClient(cfg, gateway=gw, credential_id="cred_or_daily")
+
+    call_count = 0
+
+    async def fake_call(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        raise RuntimeError(
+            "OpenAI API error (429): Rate limit exceeded: free-models-per-day. "
+            "Add 10 credits to unlock 1000 free model requests per day"
+        )
+
+    with patch("core.llm.client.call_openai", side_effect=fake_call):
+        with pytest.raises(QuotaExhaustedError):
+            await client.complete([Message(role="user", content="hello")])
+
+        assert call_count == 1
+
+        with pytest.raises(CircuitOpenError):
+            await client.complete([Message(role="user", content="hello again")])
+        assert call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_engine_surfaces_upstream_quota_error_instead_of_no_findings():
+    cfg = LLMConfig(
+        provider="openrouter",
+        api_key="sk-or-test",
+        model="google/gemma-3-27b-it:free",
+        base_url="https://openrouter.ai/api/v1",
+    )
+    llm = LLMClient(cfg, enable_cache=False)
+
+    async def always_quota_fail(*args, **kwargs):
+        raise QuotaExhaustedError(
+            "Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day"
+        )
+
+    llm.complete = AsyncMock(side_effect=always_quota_fail)
+
+    report = await run_research(
+        question="last 50 years of Indian independence",
+        llm=llm,
+        searxng_url="http://localhost:8080",
+        max_rounds=1,
+        mode="brief",
+    )
+    assert report.status == "failed"
+    assert "free-models-per-day" in report.body_md
+    assert "No findings could be gathered" not in report.body_md
+
+
+@pytest.mark.asyncio
+async def test_engine_brief_1_round_skips_redundant_llm_stages_and_synthesizes():
+    from core.research.schemas import ResearchNote, SubAgentRole
+
+    cfg = LLMConfig(provider="openai", api_key="sk-test", model="gpt-4o", base_url="https://api.openai.com/v1")
+    llm = LLMClient(cfg, enable_cache=False)
+
+    brief_json = '{"normalized_question":"Q","research_goal":"G","question_type":"TECHNICAL","sub_questions":["SQ1"]}'
+    plan_json = '{"search_tracks":[{"track_id":"T1","sub_question":"SQ1","focus_areas":["A"],"preferred_source_types":["web"],"query_templates":["q1"],"is_critical":true}],"hypotheses":[],"contradiction_targets":[],"stopping_conditions":["Done"]}'
+
+    llm.complete = AsyncMock(side_effect=[
+        LLMResponse(content=brief_json, tokens_in=40, tokens_out=40, model="gpt-4o"),
+        LLMResponse(content=plan_json, tokens_in=40, tokens_out=40, model="gpt-4o"),
+        LLMResponse(content="# Executive Brief\n\nSynthesized report [1].", tokens_in=80, tokens_out=80, model="gpt-4o"),
+    ])
+
+    async def fake_dispatch_parallel(*args, **kwargs):
+        note = ResearchNote(
+            agent_id="r1_sa1",
+            role=SubAgentRole.GENERAL,
+            track_id="T1",
+            sub_question="SQ1",
+            summary="India underwent major economic reforms in 1991.",
+            key_claims=["Economic reforms began in 1991."],
+            sources=[
+                EvidenceSnippet.from_excerpt(
+                    "https://en.wikipedia.org/wiki/History_of_India",
+                    "India underwent major economic reforms in 1991.",
+                    title="History of India",
+                )
+            ],
+        )
+        return [note], []
+
+    with patch("core.research.engine.SupervisorAgent.dispatch_parallel", side_effect=fake_dispatch_parallel), \
+         patch("core.research.engine.SynthesizerAgent.synthesize_round") as mock_synth_round, \
+         patch("core.research.engine.ContradictionAgent.run") as mock_contra, \
+         patch("core.research.synthesis.planner.create_report_plan") as mock_plan:
+        report = await run_research(
+            question="last 50 years of Indian independence",
+            llm=llm,
+            searxng_url="http://localhost:8080",
+            max_rounds=1,
+            mode="brief",
+        )
+        assert report.status in ("completed", "completed_with_warnings")
+        assert "Synthesized report" in report.body_md
+        mock_synth_round.assert_not_called()
+        mock_contra.assert_not_called()
+        mock_plan.assert_not_called()

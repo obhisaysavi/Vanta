@@ -153,6 +153,11 @@ def _raise_classified(msg: str, *, provider: str, model: str = "") -> None:
         or "credit balance is too low" in m
         or "billing" in m
         or "quota exhausted" in m
+        or "free-models-per-day" in m
+        or "free_daily_limit" in m
+        or "daily limit" in m
+        or "per-day" in m
+        or "add 10 credits" in m
     ):
         raise QuotaExhaustedError(msg, provider=provider, model=model)
     if "rate-limited" in m or "rate limit" in m or "429" in m or "resource_exhausted" in m:

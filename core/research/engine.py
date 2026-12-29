@@ -291,8 +291,8 @@ async def run_research(
             else:
                 consecutive_empty_rounds = 0
 
-            # Incremental evolving report (bounded sliding window)
-            if new_findings:
+            # Incremental evolving report: skip in 1-round / brief mode to save LLM quota
+            if new_findings and effective_rounds > 1 and mode_config.name != "brief":
                 window_findings = new_findings[-synthesis_window:]
                 try:
                     state.evolving_report = await synthesizer_agent.synthesize_round(state, window_findings)
@@ -300,8 +300,12 @@ async def run_research(
                     state.warnings.append(f"Incremental synthesis stopped by budget/quota: {exc}")
                     break
 
-            # Contradiction detection (graceful degradation)
-            if state.budget is None or not state.budget.should_stop_exploring():
+            # Contradiction detection: skip in brief / 1-round mode to save quota
+            if (
+                effective_rounds > 1
+                and mode_config.name != "brief"
+                and (state.budget is None or not state.budget.should_stop_exploring())
+            ):
                 try:
                     state.contradictions = await contradiction_agent.run(state)
                 except Exception as exc:
@@ -496,6 +500,23 @@ async def run_research(
     # Final report
     # -----------------------------------------------------------------------
     if not state.findings:
+        quota_warns = [w for w in state.warnings if any(k in w.lower() for k in ("quota", "rate", "circuit", "credit", "429", "401", "403"))]
+        if quota_warns:
+            return ReportOutput(
+                query=question,
+                summary="Provider quota or rate limit reached before research could complete.",
+                body_md=(
+                    "### Provider Quota / Rate Limit Reached\n\n"
+                    f"Your LLM provider rejected requests before sources could be processed:\n\n"
+                    f"> `{quota_warns[0]}`\n\n"
+                    "**How to fix:**\n"
+                    "- Switch to a key with remaining daily quota (OpenRouter free tier is capped at 50 requests/day across all free models)\n"
+                    "- Or use a paid model preset / local Ollama (`http://localhost:11434/v1`)"
+                ),
+                citations=[],
+                warnings=list(state.warnings),
+                status="failed",
+            )
         err_detail = f"\n\n**Search error:** {_last_search_error}" if _last_search_error else ""
         return ReportOutput(
             query=question,
@@ -511,34 +532,14 @@ async def run_research(
             citations=[],
         )
 
-    # If synthesis never produced a report (e.g. all synthesis calls timed out),
-    # fall back to a compiled findings report rather than losing the gathered data.
-    if not state.evolving_report and state.findings:
-        logger.warning(
-            "Synthesis produced no evolving report; compiling fallback from %d finding(s)",
-            len(state.findings),
-        )
-        fallback_body = _fallback_report(question, state.findings)
-        warnings = list(state.warnings) + ["Synthesis produced no evolving report; compiling fallback from findings"]
-        return ReportOutput(
-            query=question,
-            summary=f"Research completed with {len(state.findings)} findings (synthesis timed out).",
-            body_md=fallback_body,
-            citations=[
-                {"id": f"src_{i+1}", "url": f.url, "title": f.title}
-                for i, f in enumerate(state.findings)
-            ],
-            warnings=warnings,
-            status="completed_with_warnings",
-        )
-
-    # Pre-synthesis: Evidence Audit and Structured Report Planning
-    try:
-        from core.research.synthesis.planner import audit_evidence, create_report_plan
-        audit_result = audit_evidence(state)
-        state.report_plan = await create_report_plan(state, audit_result, llm)
-    except Exception as exc:
-        logger.warning(f"Evidence audit/report planning failed (non-fatal): {exc}")
+    # Pre-synthesis: Evidence Audit and Structured Report Planning (skip LLM call in brief/1R mode)
+    if mode_config.name != "brief" and effective_rounds > 1:
+        try:
+            from core.research.synthesis.planner import audit_evidence, create_report_plan
+            audit_result = audit_evidence(state)
+            state.report_plan = await create_report_plan(state, audit_result, llm)
+        except Exception as exc:
+            logger.warning(f"Evidence audit/report planning failed (non-fatal): {exc}")
 
     try:
         report = await synthesizer_agent.run(state)
