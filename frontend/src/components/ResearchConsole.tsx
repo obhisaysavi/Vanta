@@ -28,6 +28,7 @@ import { CustomSelect, SelectOption } from "./ui/CustomSelect";
 import { PlanApprovalCard, PendingPlanData } from "./v2/PlanApprovalCard";
 import { SubAgentSwimlanes, LiveSubAgent } from "./v2/SubAgentSwimlanes";
 import { ProvenanceCitations } from "./v2/ProvenanceCitations";
+import { AgentWorkflowCanvas } from "./v2/AgentWorkflowCanvas";
 
 const SCOPES = [
   { id: "research", label: "All Web (Research)", desc: "Balanced evidence & structured citations", rounds: 3 },
@@ -707,41 +708,44 @@ export function ResearchConsole() {
   const currentScope = SCOPES.find((s) => s.id === mode) || SCOPES[0];
 
   return (
-    <div className={`w-full transition-all duration-300 mx-auto ${!loading && !report ? "max-w-[880px] min-h-[calc(100vh-140px)] flex flex-col justify-center" : "max-w-5xl"}`}>
-      {/* 0. Centered Time Greeting Header (Only visible on Idle Query Screen) */}
+    <div className={`w-full transition-all duration-300 mx-auto ${!loading && !report ? "max-w-[980px] min-h-[calc(100vh-140px)] flex flex-col justify-center py-4" : "max-w-5xl"}`}>
+      {/* 0. Agentic Mission Header (Idle Screen) */}
       {!loading && !report && (
-        <header className="hero text-center mb-8 flex flex-col items-center gap-1.5">
+        <header className="hero text-center mb-6 flex flex-col items-center gap-2">
+          <div className="inline-flex items-center gap-2 rounded-full border border-indigo-400/25 bg-indigo-500/10 px-3.5 py-1 text-[11px] font-mono uppercase tracking-[0.18em] text-indigo-200">
+            <Sparkles className="size-3 text-indigo-300" />
+            <span>Supervisor · Parallel Sub-Agents · Citation Auditor</span>
+          </div>
           <h1
-            className="text-4xl sm:text-5xl md:text-6xl font-normal tracking-tight leading-[1.15] text-foreground"
+            className="text-4xl sm:text-5xl md:text-6xl font-normal tracking-tight leading-[1.1] text-foreground"
             style={{ fontFamily: "'Instrument Serif', serif" }}
           >
-            {greeting.split(/(Researcher|curious mind)/g).map((part, i) =>
-              part === "Researcher" || part === "curious mind" ? (
-                <span
-                  key={i}
-                  className="bg-gradient-to-r from-purple-400 via-indigo-300 to-pink-400 bg-clip-text text-transparent font-medium"
-                >
-                  {part}
-                </span>
-              ) : (
-                part
-              )
-            )}
+            Deploy your{" "}
+            <span className="bg-gradient-to-r from-sky-300 via-indigo-300 to-purple-300 bg-clip-text text-transparent">
+              Deep Research Agent
+            </span>
           </h1>
-          <h2 className="text-xl sm:text-2xl md:text-3xl font-medium text-slate-100 tracking-tight">
-            What would you like to know?
-          </h2>
-          <p className="text-sm text-muted-foreground max-w-md mx-auto mt-1">
-            Use one of the common prompts below or enter your own to begin
+          <p className="text-sm text-slate-300/80 max-w-xl mx-auto">
+            Decomposes your mission, spawns isolated specialist sub-agents in parallel, detects evidence gaps, and audits every citation before writing.
           </p>
         </header>
       )}
 
       {/* ============================================================ */}
-      {/* 1. Floating Input Card (Exact Match with Screenshot)          */}
+      {/* 1. Agentic Workflow Blueprint + Mission Composer              */}
       {/* ============================================================ */}
       {!loading && !report && (
-        <div className="w-full space-y-3.5" id="queryCard">
+        <div className="w-full space-y-4" id="queryCard">
+          {/* Interactive Multi-Agent Workflow DAG */}
+          <AgentWorkflowCanvas
+            activeStageIndex={-1}
+            isPausedHitl={false}
+            autoApprove={autoApprove}
+            rounds={rounds}
+            maxCostUsd={maxCostUsd}
+            mode={mode}
+          />
+
           <div className="floating-input-card">
             {/* Top row: Textarea on left, Scope pill on top-right */}
             <div className="input-top-row">
@@ -752,7 +756,7 @@ export function ResearchConsole() {
                 onChange={(e) => setQuery(e.target.value)}
                 onKeyDown={handleQueryKeyDown}
                 maxLength={2000}
-                placeholder="Ask whatever you want...."
+                placeholder="Define your research mission (e.g. Compare Snowflake, Databricks & ClickHouse TCO at 50TB)..."
                 rows={3}
               />
 
@@ -1041,20 +1045,16 @@ export function ResearchConsole() {
             </div>
           </div>
 
-          {/* 7-Stage Visual Pipeline Tracker */}
-          <div className="pipeline-tracker">
-            {STAGES.map((s, idx) => {
-              let cls = "pending";
-              if (idx < activeStageIndex) cls = "completed";
-              else if (idx === activeStageIndex) cls = "active";
-              return (
-                <div key={s.id} className={`pipeline-stage ${cls}`}>
-                  <div className="stage-num">{s.stageNum}</div>
-                  <div className="stage-name">{s.name}</div>
-                </div>
-              );
-            })}
-          </div>
+          {/* Live Interactive Multi-Agent Workflow DAG */}
+          <AgentWorkflowCanvas
+            activeStageIndex={activeStageIndex}
+            isPausedHitl={Boolean(pendingPlan)}
+            autoApprove={autoApprove}
+            rounds={rounds}
+            maxCostUsd={maxCostUsd}
+            mode={mode}
+            liveSubAgents={liveSubAgents}
+          />
 
           {/* Animated Glowing Progress Bar */}
           <div className="progress-bar-wrap mt-4">

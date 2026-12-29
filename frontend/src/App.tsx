@@ -118,26 +118,18 @@ function App() {
             >
               Vanta
             </a>
-            <span className="rounded-full border border-white/20 bg-white/[0.03] px-2.5 py-0.5 text-[10px] font-medium tracking-[0.25em] uppercase text-muted-foreground">
-              CONSOLE
+            <span className="rounded-full border border-indigo-400/30 bg-indigo-500/10 px-2.5 py-0.5 text-[10px] font-medium tracking-[0.2em] uppercase text-indigo-200">
+              DEEP RESEARCH AGENT
             </span>
           </div>
 
           <div className="flex items-center gap-5 sm:gap-6">
             <span className="flex items-center text-xs text-muted-foreground">
               <span className="mr-2 inline-block size-2 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.9)]" />
-              Fleet Active
+              Agent Ready
             </span>
             <a
-              href={`${((typeof window !== "undefined" && localStorage.getItem("vanta_backend_url")) || (isLocalHost ? "http://localhost:8000" : "https://vanta-backend-a4il.onrender.com")).replace(/\/$/, "")}/docs`}
-              target="_blank"
-              rel="noreferrer"
-              className="text-xs text-muted-foreground transition-colors hover:text-foreground"
-            >
-              API Docs
-            </a>
-            <a
-              href="https://github.com/avirooppal/Vanta-Deep-Research-API"
+              href="https://github.com/obhisaysavi/Vanta"
               target="_blank"
               rel="noreferrer"
               className="text-xs text-muted-foreground transition-colors hover:text-foreground"
@@ -248,7 +240,7 @@ function App() {
             className="relative z-10 mx-auto flex min-h-[calc(100vh-96px)] max-w-7xl flex-col items-center justify-center px-6 pb-24 pt-20 text-center"
           >
             <p className="animate-fade-rise text-sm font-medium uppercase tracking-[0.32em] text-muted-foreground">
-              Privacy-first Research-as-a-Service API
+              Autonomous Multi-Agent Deep Research
             </p>
 
             <h1

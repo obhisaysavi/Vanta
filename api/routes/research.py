@@ -56,15 +56,6 @@ class ChatRequest(BaseModel):
     model: Optional[str] = None
 
 
-class BatchResearchRequest(BaseModel):
-    queries: list[str]
-    mode: Optional[str] = "research"
-    max_rounds: int = 3
-    total_max_cost_usd: float = 5.0
-    auto_approve: bool = True
-    worker_model: Optional[str] = None
-
-
 @router.get("/modes")
 async def get_modes():
     return {"modes": list_available_modes()}
@@ -73,25 +64,7 @@ async def get_modes():
 @router.post("/research", response_model=ResearchResponse, status_code=202)
 async def submit_research(body: ResearchRequest, request: Request):
     from core.sentinel.policy import validate_job_policy
-    from core.raas.control_plane import get_idempotency_store
     from fastapi import HTTPException
-
-    # Idempotency-Key guard: prevent duplicate job creation / double billing on retries
-    idem_key = request.headers.get("Idempotency-Key")
-    tenant_scope = getattr(request.state, "org_id", None) or "byok"
-    if idem_key:
-        existing_id = get_idempotency_store().get(tenant_scope, idem_key)
-        if existing_id:
-            async with get_db_session() as db:
-                existing_job = await db.get(ResearchJob, existing_id)
-                if existing_job:
-                    return ResearchResponse(
-                        id=existing_job.id,
-                        status=existing_job.status,
-                        query=existing_job.query,
-                        mode=getattr(existing_job, "mode", None) or "research",
-                        created_at=existing_job.created_at.isoformat(),
-                    )
 
     provider = body.provider or (
         getattr(request.state, "transient_backend", None) or {}
@@ -179,9 +152,6 @@ async def submit_research(body: ResearchRequest, request: Request):
     await redis.enqueue_job("run_research_job", job_id, _job_id=job_id)
     await redis.aclose()
 
-    if idem_key:
-        get_idempotency_store().set(tenant_scope, idem_key, job_id)
-
     return ResearchResponse(
         id=job_id,
         status="queued",
@@ -189,40 +159,6 @@ async def submit_research(body: ResearchRequest, request: Request):
         mode=mode_cfg.name,
         created_at=job.created_at.isoformat(),
     )
-
-
-@router.post("/research/batch", status_code=202)
-async def submit_research_batch(body: BatchResearchRequest, request: Request):
-    """Submit up to 25 research jobs under a single shared USD cost ceiling."""
-    if not body.queries or len(body.queries) > 25:
-        raise HTTPException(status_code=422, detail="Batch must contain between 1 and 25 queries.")
-
-    per_job_cost = round(max(0.05, body.total_max_cost_usd / len(body.queries)), 4)
-    base_policy = BudgetPolicy.for_mode(body.mode or "research")
-    shared_budget = base_policy.model_copy(update={"max_cost_usd": per_job_cost})
-
-    batch_id = f"bat_{uuid.uuid4().hex[:12]}"
-    created_jobs = []
-    for q in body.queries:
-        sub_req = ResearchRequest(
-            query=q,
-            mode=body.mode,
-            max_rounds=body.max_rounds,
-            auto_approve=body.auto_approve,
-            worker_model=body.worker_model,
-            budget=shared_budget,
-            metadata={"batch_id": batch_id},
-        )
-        res = await submit_research(sub_req, request)
-        created_jobs.append(res.model_dump())
-
-    return {
-        "batch_id": batch_id,
-        "count": len(created_jobs),
-        "total_max_cost_usd": body.total_max_cost_usd,
-        "per_job_max_cost_usd": per_job_cost,
-        "jobs": created_jobs,
-    }
 
 
 @router.get("/research/{job_id}")
@@ -307,50 +243,6 @@ async def get_research_job(job_id: str, request: Request):
             }
 
     return response_data
-
-
-@router.get("/research/{job_id}/trace")
-async def get_research_trace(job_id: str, request: Request):
-    """Return full agent execution trace and cost breakdown for observability."""
-    from db.models.tenant import AgentTrace
-
-    async with get_db_session() as db:
-        job = await db.get(ResearchJob, job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail="Job not found")
-        res = await db.execute(
-            select(AgentTrace).where(AgentTrace.job_id == job_id).order_by(AgentTrace.created_at.asc())
-        )
-        traces = res.scalars().all()
-
-    total_tokens = sum((t.tokens_in + t.tokens_out) for t in traces)
-    total_cost = round(sum(t.cost_usd for t in traces), 6)
-    total_latency_ms = sum(t.latency_ms for t in traces)
-
-    return {
-        "job_id": job_id,
-        "status": job.status,
-        "summary": {
-            "step_count": len(traces),
-            "total_tokens": total_tokens,
-            "total_cost_usd": total_cost,
-            "total_latency_ms": total_latency_ms,
-        },
-        "steps": [
-            {
-                "id": t.id,
-                "node_name": t.node_name,
-                "agent_role": t.agent_role,
-                "model": t.model,
-                "tokens_in": t.tokens_in,
-                "tokens_out": t.tokens_out,
-                "cost_usd": t.cost_usd,
-                "latency_ms": t.latency_ms,
-                "created_at": t.created_at.isoformat(),
-            }
-            for t in traces
-        ],
-    }
 
 
 @router.get("/research/{job_id}/stream")
