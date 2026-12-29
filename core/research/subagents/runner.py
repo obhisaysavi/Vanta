@@ -91,7 +91,7 @@ Objective: {objective}
 Boundaries: {boundaries}
 Query guidance: {query_guidance}
 
-Return ONLY a JSON array of 1-3 sharp, non-redundant web search queries."""
+Return ONLY a JSON array of 2 concise keyword search queries (3 to 6 words each, no filler words, no question marks)."""
 
 _SUBAGENT_COMPRESS_PROMPT = """\
 Role: {role_name} — {mandate}
@@ -175,9 +175,10 @@ async def run_specialist_subagent(
     # Deduplicate queries across all parallel sub-agents
     queries = await dedupe.claim_queries(candidate_queries[:3])
 
-    # 2. Execute bounded web searches
+    # 2. Execute bounded web searches (reserve at least half of tool budget for fetching pages!)
+    max_searches = max(1, min(2, max_tools // 2))
     discovered_urls: list[str] = []
-    for q in queries:
+    for q in queries[:max_searches]:
         if not _can_use_tool():
             break
         tool_calls_used += 1
@@ -185,15 +186,15 @@ async def run_specialist_subagent(
         if budget is not None:
             budget.record_tool_call(1)
         try:
-            results = await search_fn(q, searxng_url, num_results=4)
+            results = await search_fn(q, searxng_url, num_results=5)
             for item in results or []:
                 if getattr(item, "url", None):
                     discovered_urls.append(item.url)
         except Exception as exc:
             logger.warning("SubAgent %s search error for '%s': %s", assignment.agent_id, q, exc)
 
-    # 3. Claim unique URLs up to remaining tool budget (cap at 4 pages per sub-agent)
-    remaining_tools = max(0, max_tools - tool_calls_used)
+    # 3. Claim unique URLs up to remaining tool budget (up to 4 pages per sub-agent)
+    remaining_tools = max(1, max_tools - tool_calls_used)
     urls_to_fetch = await dedupe.claim_urls(discovered_urls, limit=min(4, remaining_tools))
 
     # 4. Fetch, sanitize, and hash evidence snippets

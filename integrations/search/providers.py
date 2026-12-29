@@ -188,14 +188,25 @@ class WikipediaSearchProvider(SearchProvider):
             return resp.json().get("query", {}).get("search", [])
 
         items = await _query_wiki(query)
-        if not items:
-            # Retry with concise top keywords (strip years & filler words that fail MediaWiki AND search)
+        if len(items) < 2:
+            # Retry with concise high-signal keywords (strip years, question words, and boilerplate)
             import re
-            stop = {"what", "when", "where", "which", "about", "current", "state", "details", "production", "pitfalls", "recommendations", "2024", "2025", "2026"}
+            stop = {
+                "what", "when", "where", "which", "about", "current", "state", "evidence",
+                "regarding", "major", "challenges", "bottlenecks", "counterarguments",
+                "quantitative", "metrics", "timelines", "details", "production", "pitfalls",
+                "recommendations", "context", "last", "years", "overview", "analysis",
+                "2023", "2024", "2025", "2026", "the", "and", "for", "with", "from", "how",
+            }
             tokens = [t for t in re.findall(r"[A-Za-z0-9\-]{3,}", query) if t.lower() not in stop]
             short_q = " ".join(tokens[:4])
             if short_q and short_q.lower() != query.lower():
-                items = await _query_wiki(short_q)
+                extra = await _query_wiki(short_q)
+                seen_titles = {it.get("title") for it in items}
+                for it in extra:
+                    if it.get("title") not in seen_titles:
+                        items.append(it)
+                        seen_titles.add(it.get("title"))
 
         results: list[SearchResult] = []
         for item in items[:num_results]:
