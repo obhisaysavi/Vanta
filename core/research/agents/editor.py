@@ -63,11 +63,23 @@ Draft Report to Edit:
             response = await self._complete(messages, complexity="low", timeout=120)
             edited_text = strip_thinking(response.content).strip()
 
-            # Safety guard: ensure the editor did not wipe out citations or drop more than 50% length
+            # Safety guard: reject reasoning scratchpad leaks, lost headings, or citation drift
             orig_citations = set(re.findall(r"\[\d+\]", report.body_md))
             edited_citations = set(re.findall(r"\[\d+\]", edited_text))
+            lower_head = edited_text[:120].lower()
+            is_scratchpad = any(
+                lower_head.startswith(p)
+                for p in ("we need to ", "let's ", "okay, ", "first, ", "the user wants", "to polish ")
+            )
+            orig_has_headings = bool(re.search(r"^#{1,3}\s+", report.body_md, re.MULTILINE))
+            edited_has_headings = bool(re.search(r"^#{1,3}\s+", edited_text, re.MULTILINE))
 
-            if len(edited_text.split()) >= 15 and orig_citations.issubset(edited_citations or {1}):
+            if (
+                not is_scratchpad
+                and (not orig_has_headings or edited_has_headings)
+                and len(edited_text.split()) >= 15
+                and orig_citations.issubset(edited_citations or {1})
+            ):
                 report.body_md = edited_text
                 # Refresh executive summary from first section
                 summary_cand = edited_text.split("\n\n")[0].lstrip("#").strip()
